@@ -2903,7 +2903,7 @@ def main():
         data = load(USERS, {"users": []})
         total = 0
         for x in data["users"]:
-            if x["role"] == "owner" and x.get("push"):
+            if x["role"] == "owner" and (x.get("push") or x.get("up")):
                 total += send_push(x["id"], "مساعدي", "تجربة ✓ التنبيهات شغالة")
         print("وصل لـ %d جهاز." % total if total else
               "ما وصل لأي جهاز. افتح التطبيق في الآيفون (بعد التحديث) واسمح بالتنبيهات، وجرّب مرة ثانية.")
