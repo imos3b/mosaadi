@@ -20,11 +20,12 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.12.0"
+VERSION = "1.14.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
 import base64
+import datetime
 import difflib
 import hashlib
 import hmac
@@ -134,7 +135,7 @@ def claude_used(u):
 def public(u):
     """اللي نرجّعه للتطبيق: بدون المفتاح ومفتاح Claude الخاص."""
     out = {k: v for k, v in u.items() if k not in ("token_hash", "claude_key", "claude_usage", "extra_tokens", "device_id", "memory", "backup_at", "learned", "push", "devices",
-                                                     "mem", "mem_proposal", "mem_tidy_at", "last_model")}
+                                                     "mem", "mem_proposal", "mem_tidy_at", "last_model", "projects", "tasks", "up")}
     out.setdefault("paired", True)
     out["claude_limit"] = u.get("claude_limit", CLAUDE_DEFAULT_LIMIT)
     out["claude_used"] = claude_used(u)
@@ -371,6 +372,10 @@ class Gateway(BaseHTTPRequestHandler):
             if path == "/gateway/context" and method == "POST":
                 req = json.loads(self.body() or b"{}")
                 return self.reply(200, build_context(u, str(req.get("q", ""))[:2000], str(req.get("conversation", ""))[:64]))
+            if path.startswith("/gateway/projects"):
+                return self.projects_api(u, method, path)
+            if path.startswith("/gateway/tasks"):
+                return self.tasks_api(u, method, path)
             if path == "/gateway/me/archive" and method == "DELETE":
                 conv = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("conversation", [""])[0]
                 if conv:
@@ -389,6 +394,8 @@ class Gateway(BaseHTTPRequestHandler):
                 return self.set_name(u)
             if path == "/gateway/me/push" and method == "POST":
                 return self.register_push(u)
+            if path == "/gateway/me/push/test" and method == "POST":
+                return self.reply(200, {"sent": send_push(u["id"], "مساعدي", "تجربة ✓ الإشعارات شغالة")})
             if path == "/gateway/brief":
                 return self.brief_api(u, method)
             if path == "/gateway/studies" and method == "GET":
@@ -530,6 +537,185 @@ class Gateway(BaseHTTPRequestHandler):
         if not text.strip():
             return self.error(422, "الملف ما فيه نص أقدر أقراه.")
         return self.reply(200, {"name": name, "text": text[:300_000], "pages": pages})
+
+    # ── المشاريع ──
+    def projects_api(self, u, method, path):
+        if not has(u, "chat"):
+            return self.error(403, "ما عندك صلاحية.")
+        parts = [p for p in path.split("/")[3:] if p]      # [id, files, fid] …
+        pid = re.sub(r"[^0-9a-f]", "", parts[0]) if parts else ""
+
+        def listing(x):
+            return [{k: p.get(k) for k in ("id", "name", "instructions", "convs", "files", "created")}
+                    for p in x.get("projects", [])]
+        if not parts:
+            if method == "GET":
+                return self.reply(200, {"projects": listing(u)})
+            if method == "POST":
+                req = json.loads(self.body() or b"{}")
+                res = {}
+
+                def put(x):
+                    ps = x.setdefault("projects", [])
+                    p = next((p for p in ps if p["id"] == req.get("id")), None)
+                    if p is None:
+                        if len(ps) >= 50:
+                            return
+                        p = {"id": secrets.token_hex(4), "convs": [], "files": [], "created": int(time.time())}
+                        ps.insert(0, p)
+                    p["name"] = _norm(req.get("name", p.get("name", "مشروع"))) [:60] or "مشروع"
+                    p["instructions"] = str(req.get("instructions", p.get("instructions", "")))[:4000]
+                    res["p"] = p
+                    res["all"] = listing(x)
+                update_user(u["id"], put)
+                return self.reply(200, {"project": res.get("p"), "projects": res.get("all", [])})
+        if len(parts) == 1 and method == "DELETE":
+            update_user(u["id"], lambda x: x.update(projects=[p for p in x.get("projects", []) if p["id"] != pid]))
+            try:
+                os.remove(_proj_file(u["id"], pid))
+            except OSError:
+                pass
+            return self.reply(200, {"projects": listing(find_user_by_id(u["id"]))})
+        if len(parts) == 2 and parts[1] == "conversations" and method == "POST":
+            req = json.loads(self.body() or b"{}")
+            conv = str(req.get("conversation", ""))[:64]
+
+            def link(x):
+                for p in x.get("projects", []):
+                    p["convs"] = [c for c in p.get("convs", []) if c != conv]   # محادثة وحدة = مشروع واحد
+                    if p["id"] == pid and req.get("add", True) and conv:
+                        p["convs"].insert(0, conv)
+                        p["convs"] = p["convs"][:500]
+            update_user(u["id"], link)
+            return self.reply(200, {"projects": listing(find_user_by_id(u["id"]))})
+        if len(parts) >= 2 and parts[1] == "files":
+            proj = next((p for p in u.get("projects", []) if p["id"] == pid), None)
+            if not proj:
+                return self.error(404, "المشروع مو موجود.")
+            path_store = _proj_file(u["id"], pid)
+            if method == "POST" and len(parts) == 2:
+                if len(proj.get("files", [])) >= PROJECT_MAX_FILES:
+                    return self.error(400, "وصلت الحد (%d ملف)." % PROJECT_MAX_FILES)
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > 25_000_000:
+                    return self.error(413, "الملف كبير (أكثر من 25MB).")
+                name = urllib.parse.unquote(self.headers.get("X-Filename", "file"))[:200]
+                data = self.body()
+                try:
+                    if self.headers.get("X-Plain-Text") == "1":
+                        text = data.decode("utf-8", "ignore")
+                    else:
+                        text, _ = extract_text(name, data)
+                except Exception as e:
+                    return self.error(422, "ما قدرت أقرأ الملف: %s" % e)
+                text = text[:PROJECT_FILE_CHARS]
+                if not text.strip():
+                    return self.error(422, "الملف ما فيه نص أقدر أقراه.")
+                fid = secrets.token_hex(4)
+                with ARCHIVE_LOCK:
+                    store = load(path_store, {"chunks": []})
+                    store["chunks"] += [{"file": name, "fid": fid, "text": c, "emb": None} for c in _chunks(text)]
+                    save(path_store, store)
+                meta = {"id": fid, "name": name, "chars": len(text), "at": int(time.time())}
+
+                def add(x):
+                    for p in x.get("projects", []):
+                        if p["id"] == pid:
+                            p.setdefault("files", []).append(meta)
+                update_user(u["id"], add)
+                EMBED_EVENT.set()
+                return self.reply(200, {"file": meta, "projects": listing(find_user_by_id(u["id"]))})
+            if method == "DELETE" and len(parts) == 3:
+                fid = re.sub(r"[^0-9a-f]", "", parts[2])
+                with ARCHIVE_LOCK:
+                    store = load(path_store, {"chunks": []})
+                    store["chunks"] = [c for c in store["chunks"] if c.get("fid") != fid]
+                    save(path_store, store)
+
+                def rm(x):
+                    for p in x.get("projects", []):
+                        if p["id"] == pid:
+                            p["files"] = [f for f in p.get("files", []) if f["id"] != fid]
+                update_user(u["id"], rm)
+                return self.reply(200, {"projects": listing(find_user_by_id(u["id"]))})
+        return self.error(404, "مو موجود.")
+
+    # ── المهام المجدولة ──
+    def tasks_api(self, u, method, path):
+        if not has(u, "chat"):
+            return self.error(403, "ما عندك صلاحية.")
+        parts = [p for p in path.split("/")[3:] if p]
+
+        def listing(x):
+            return [{k: v for k, v in t.items() if k != "running_since"} for t in x.get("tasks", [])]
+        if not parts:
+            if method == "GET":
+                return self.reply(200, {"tasks": listing(u)})
+            if method == "POST":
+                req = json.loads(self.body() or b"{}")
+                res = {}
+
+                def put(x):
+                    ts = x.setdefault("tasks", [])
+                    old = next((t for t in ts if t["id"] == req.get("id")), None)
+                    if old is None and len(ts) >= TASKS_MAX:
+                        return
+                    t = clean_task(req, old)
+                    if old is None:
+                        ts.insert(0, t)
+                    else:
+                        ts[ts.index(old)] = t
+                    res["t"] = t
+                update_user(u["id"], put)
+                if not res.get("t"):
+                    return self.error(400, "وصلت الحد (%d مهمة)." % TASKS_MAX)
+                return self.reply(200, {"task": res["t"], "tasks": listing(find_user_by_id(u["id"]))})
+        if parts == ["parse"] and method == "POST":
+            req = json.loads(self.body() or b"{}")
+            text = str(req.get("text", "")).strip()[:1000]
+            model = pick_local_model(str(req.get("model") or ""))
+            if not text or not model:
+                return self.error(400, "يحتاج موديل محلي.")
+            now_dt = datetime.datetime.now()
+            prompt = (TASK_PARSE_PROMPT.replace("{today}", now_dt.date().isoformat())
+                      .replace("{weekday}", DAYS_AR[(now_dt.weekday() + 1) % 7])
+                      .replace("{now}", now_dt.strftime("%H:%M")).replace("{text}", text))
+            try:
+                out = ask_json(model, prompt, timeout=180)
+            except Exception as e:
+                return self.error(502, "ما قدرت أفهم المهمة: %s" % e)
+            if not out.get("title") and not out.get("prompt"):
+                return self.error(422, "ما فهمت وش تبي أجدول.")
+            res = {}
+
+            def put(x):
+                ts = x.setdefault("tasks", [])
+                if len(ts) >= TASKS_MAX:
+                    return
+                t = clean_task(dict(out, model=str(req.get("model") or "")))
+                ts.insert(0, t)
+                res["t"] = t
+            update_user(u["id"], put)
+            if not res.get("t"):
+                return self.error(400, "وصلت الحد (%d مهمة)." % TASKS_MAX)
+            return self.reply(200, {"task": res["t"], "reply": _norm(out.get("reply", ""))[:200]})
+        tid = re.sub(r"[^0-9a-f]", "", parts[0])
+        task = next((t for t in u.get("tasks", []) if t["id"] == tid), None)
+        if not task:
+            return self.error(404, "المهمة مو موجودة.")
+        if len(parts) == 1 and method == "DELETE":
+            update_user(u["id"], lambda x: x.update(tasks=[t for t in x.get("tasks", []) if t["id"] != tid]))
+            try:
+                os.remove(_mem_file(u["id"], "task-" + tid))
+            except OSError:
+                pass
+            return self.reply(200, {"tasks": listing(find_user_by_id(u["id"]))})
+        if parts[1:] == ["runs"]:
+            return self.reply(200, {"runs": load(_mem_file(u["id"], "task-" + tid), [])})
+        if parts[1:] == ["run"] and method == "POST":
+            threading.Thread(target=_run_task_safe, args=(u["id"], dict(task)), daemon=True).start()
+            return self.reply(200, {"started": True})
+        return self.error(404, "مو موجود.")
 
     # ── صوت القراءة الطبيعي: يمرّر لخادم الصوت على الماك (mac-setup/tts) ──
     def tts_api(self, u, method):
@@ -695,6 +881,22 @@ class Gateway(BaseHTTPRequestHandler):
 
     def register_push(self, u):
         req = json.loads(self.body() or b"{}")
+        if req.get("platform") == "unifiedpush":
+            # الأندرويد: عنوان ntfy (UnifiedPush) نرسل له الإشعار
+            endpoint = str(req.get("endpoint", "")).strip()
+            device = str(req.get("device_id", ""))[:64]
+            if not re.match(r"^https?://[^\s]{8,400}$", endpoint):
+                return self.error(400, "عنوان الإشعارات غلط.")
+            with LOCK:
+                data = load(USERS, {"users": []})
+                for x in data["users"]:
+                    if x["id"] == u["id"]:
+                        ups = [e for e in x.get("up", []) if e["endpoint"] != endpoint and (not device or e.get("device") != device)]
+                        if not req.get("remove"):
+                            ups.append({"endpoint": endpoint, "device": device, "at": int(time.time())})
+                        x["up"] = ups[-5:]
+                save(USERS, data)
+            return self.reply(200, {"push": True})
         token = re.sub(r"[^0-9a-fA-F]", "", str(req.get("token", "")))
         env = "sandbox" if req.get("env") == "sandbox" else "production"
         if not 32 <= len(token) <= 200:
@@ -1627,12 +1829,36 @@ def apns_jwt(apns):
     return token
 
 
+def send_unifiedpush(u, title, body, extra=None):
+    """الأندرويد: يرسل للـ ntfy (UnifiedPush)، والتطبيق يطلّع الإشعار باسمه."""
+    sent, dead = 0, []
+    payload = json.dumps(dict(extra or {}, title=title, body=body), ensure_ascii=False).encode()
+    for e in u.get("up", []):
+        try:
+            req = urllib.request.Request(e["endpoint"], data=payload, method="POST",
+                                         headers={"Content-Type": "application/json", "TTL": "86400", "Urgency": "high"})
+            with urllib.request.urlopen(req, timeout=15):
+                sent += 1
+        except urllib.error.HTTPError as err:
+            if err.code in (404, 410):
+                dead.append(e["endpoint"])
+            sys.stderr.write("unifiedpush failed %s\n" % err.code)
+        except Exception as err:
+            sys.stderr.write("unifiedpush failed: %s\n" % err)
+    if dead:
+        update_user(u["id"], lambda x: x.update(up=[e for e in x.get("up", []) if e["endpoint"] not in dead]))
+    return sent
+
+
 def send_push(user_id, title, body, extra=None):
-    """يرسل لكل أجواله (الآيفون). يرجع كم وصل."""
+    """يرسل لكل أجهزته: الآيفون (APNs) والأندرويد (UnifiedPush). يرجع كم وصل."""
     apns = load(CONFIG, {}).get("apns")
     u = find_user_by_id(user_id)
-    if not apns or not u or not u.get("push"):
+    if not u:
         return 0
+    up_sent = send_unifiedpush(u, title, body, extra) if u.get("up") else 0
+    if not apns or not u.get("push"):
+        return up_sent
     payload = json.dumps(dict(extra or {}, aps={
         "alert": {"title": title, "body": body}, "sound": "default",
         "thread-id": (extra or {}).get("conversation") or "chat"}), ensure_ascii=False).encode()
@@ -1664,7 +1890,7 @@ def send_push(user_id, title, body, extra=None):
                 if x["id"] == user_id:
                     x["push"] = [t for t in x.get("push", []) if t["token"] not in dead]
             save(USERS, data)
-    return sent
+    return sent + up_sent
 
 
 # ── ملخص الصباح: كل يوم يجمع حالة السيرفرات والأقراص، ويرسلها تنبيه ──
@@ -2093,6 +2319,7 @@ def embed_worker():
                         if len(todo) == 64:
                             EMBED_EVENT.set()
                 mem_embeddings(u)
+                project_embed(u["id"])
             except Exception as e:
                 sys.stderr.write("embed failed: %s\n" % e)
 
@@ -2154,7 +2381,9 @@ def build_context(u, q, conv=""):
             seen.add(e["conv"])
             recall.append({"conv": e["conv"], "title": e["title"], "at": e["at"],
                            "q": e["q"][:500], "a": e["a"][:900], "score": round(s, 3)})
+    proj = project_for(u, conv)
     return {"memory": [i["text"] for i in chosen], "items": public_items(chosen), "recall": recall,
+            "project": project_context(u, proj, q, qv) if proj else None,
             "embeddings": not EMBED_STATE["missing"]}
 
 
@@ -2245,6 +2474,278 @@ def apply_proposal(x, accept):
             keep.update(text=c["new"], at=now)
     set_mem(x, items)
     return p.get("changes", [])
+
+
+# ─────────── المشاريع: تعليمات + ملفات يقرأ منها المساعد ───────────
+PROJECT_MAX_FILES = 30
+PROJECT_FILE_CHARS = 400_000
+CHUNK = 1200
+CHUNK_OVERLAP = 150
+
+
+def _proj_file(uid, pid):
+    return _mem_file(uid, "proj-" + re.sub(r"[^0-9a-f]", "", pid))
+
+
+def _chunks(text):
+    text = re.sub(r"[ \t]+", " ", text)
+    out, i = [], 0
+    while i < len(text):
+        piece = text[i:i + CHUNK]
+        # نقطع عند نهاية سطر أو جملة لو قريبة
+        cut = max(piece.rfind("\n"), piece.rfind(". "), piece.rfind("。"))
+        if cut > CHUNK * 0.6 and i + CHUNK < len(text):
+            piece = piece[:cut + 1]
+        if piece.strip():
+            out.append(piece.strip())
+        i += max(len(piece) - CHUNK_OVERLAP, 200)
+    return out
+
+
+def user_projects(u):
+    return [dict(p) for p in u.get("projects", [])]
+
+
+def project_for(u, conv):
+    """المشروع اللي فيه المحادثة (نسمح بفرق 5 ثواني: مفتاح الآيفون والأندرويد ممكن يختلفون شوي)."""
+    if not conv:
+        return None
+    try:
+        k = int(conv)
+    except ValueError:
+        k = None
+    for p in u.get("projects", []):
+        for c in p.get("convs", []):
+            if c == conv or (k is not None and c.isdigit() and abs(int(c) - k) <= 5000):
+                return p
+    return None
+
+
+def project_context(u, p, q, qv):
+    """تعليمات المشروع + أقرب مقاطع من ملفاته للسؤال."""
+    out = {"id": p["id"], "name": p["name"], "instructions": p.get("instructions", ""), "chunks": []}
+    store = load(_proj_file(u["id"], p["id"]), {"chunks": []})
+    chunks = store.get("chunks", [])
+    if not chunks or not q.strip():
+        return out
+    if qv and any(c.get("emb") for c in chunks):
+        scored = [(cosine(qv, c.get("emb")), c) for c in chunks if c.get("emb")]
+    else:
+        scored = [(keyword_score(q, c["text"]), c) for c in chunks]
+    scored.sort(key=lambda s: s[0], reverse=True)
+    # ملفات قليلة: نرسل أكثر
+    n = 6 if sum(len(c["text"]) for c in chunks) < 8000 else 4
+    out["chunks"] = [{"file": c["file"], "text": c["text"]} for s, c in scored[:n] if s > 0.05 or len(chunks) <= n]
+    return out
+
+
+def project_embed(uid):
+    """يحسب الـ embeddings لمقاطع ملفات المشاريع (من embed_worker)."""
+    u = find_user_by_id(uid)
+    for p in (u or {}).get("projects", []):
+        path = _proj_file(uid, p["id"])
+        with ARCHIVE_LOCK:
+            store = load(path, {"chunks": []})
+        todo = [i for i, c in enumerate(store["chunks"]) if not c.get("emb")][:64]
+        if not todo:
+            continue
+        vecs = embed([store["chunks"][i]["text"] for i in todo])
+        if not vecs:
+            return
+        with ARCHIVE_LOCK:
+            cur = load(path, {"chunks": []})
+            for i, v in zip(todo, vecs):
+                if i < len(cur["chunks"]) and cur["chunks"][i]["text"] == store["chunks"][i]["text"]:
+                    cur["chunks"][i]["emb"] = v
+            save(path, cur)
+        if len(todo) == 64:
+            EMBED_EVENT.set()
+
+
+# ─────────── المهام المجدولة ───────────
+TASKS_MAX = 40
+DAYS_AR = ["الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"]   # 0 = الأحد
+
+TASK_PARSE_PROMPT = """حوّل طلب المستخدم لمهمة مجدولة. اليوم {today} ({weekday})، والساعة الحين {now}.
+
+- reminder: تذكير بس (نرسل له النص وقت الموعد)، مثل «ذكرني الخميس أجدد الاشتراك»
+- ai: المساعد يسوي شي وقت الموعد ويرسل النتيجة، مثل «كل يوم الصبح لخص لي أخبار Apple»
+- search: true لو المهمة تحتاج معلومات جديدة من النت (أخبار، أسعار، طقس)
+- repeat: once (مرة وحدة) أو daily أو weekly
+- days (لـ weekly): أرقام الأيام، 0 = الأحد … 6 = السبت
+- date (لـ once): YYYY-MM-DD. «بكرة» = اليوم + 1
+- time: HH:MM بنظام 24 ساعة. «الصبح» بدون وقت = 07:00، «الظهر» = 12:30، «العصر» = 15:30، «المغرب/المساء» = 18:30، «الليل» = 21:00
+- title: عنوان قصير (٢-٥ كلمات)
+- prompt: للـ ai: وش يسوي بالضبط (جملة واضحة للمساعد). للـ reminder: نص التذكير اللي يوصله
+
+طلب المستخدم:
+{text}
+
+رد بـ JSON بس:
+{"kind": "ai", "title": "...", "prompt": "...", "search": false, "repeat": "daily", "time": "07:00", "days": [], "date": "", "reply": "جملة قصيرة بالعامية السعودية تأكد وش جدولت ومتى"}"""
+
+
+def task_next_run(t, after=None):
+    """الموعد الجاي للمهمة (توقيت الماك المحلي)، أو 0 لو خلصت."""
+    after = after or time.time()
+    try:
+        hh, mm = [int(x) for x in str(t.get("time", "07:00")).split(":")[:2]]
+    except ValueError:
+        hh, mm = 7, 0
+    base = datetime.datetime.fromtimestamp(after)
+    if t.get("repeat") == "once":
+        try:
+            d = datetime.datetime.strptime(t.get("date", ""), "%Y-%m-%d").replace(hour=hh, minute=mm)
+        except ValueError:
+            return 0
+        ts = d.timestamp()
+        return ts if ts > after - 60 and not t.get("last_run") else 0
+    for add in range(0, 8):
+        d = (base + datetime.timedelta(days=add)).replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if d.timestamp() <= after:
+            continue
+        if t.get("repeat") == "weekly":
+            sunday0 = (d.weekday() + 1) % 7
+            if sunday0 not in (t.get("days") or []):
+                continue
+        return d.timestamp()
+    return 0
+
+
+def describe_schedule(t):
+    tm = t.get("time", "07:00")
+    if t.get("repeat") == "daily":
+        return "كل يوم · " + tm
+    if t.get("repeat") == "weekly":
+        return "كل " + "، ".join(DAYS_AR[d] for d in sorted(t.get("days") or []) if 0 <= d <= 6) + " · " + tm
+    return "%s · %s" % (t.get("date", ""), tm)
+
+
+def clean_task(raw, old=None):
+    t = dict(old or {})
+    for k in ("title", "prompt"):
+        if k in raw:
+            t[k] = _norm(raw[k])[:600 if k == "prompt" else 80]
+    if raw.get("kind") in ("ai", "reminder"):
+        t["kind"] = raw["kind"]
+    if raw.get("repeat") in ("once", "daily", "weekly"):
+        t["repeat"] = raw["repeat"]
+    if re.match(r"^\d{1,2}:\d{2}$", str(raw.get("time", ""))):
+        h, m = str(raw["time"]).split(":")
+        t["time"] = "%02d:%02d" % (min(int(h), 23), min(int(m), 59))
+    if isinstance(raw.get("days"), list):
+        t["days"] = sorted({int(d) for d in raw["days"] if str(d).lstrip("-").isdigit() and 0 <= int(d) <= 6})
+    if "date" in raw:
+        t["date"] = str(raw.get("date") or "")[:10]
+    for k in ("search", "enabled"):
+        if k in raw:
+            t[k] = bool(raw[k])
+    if raw.get("model") is not None:
+        t["model"] = str(raw["model"])[:80]
+    t.setdefault("id", secrets.token_hex(4))
+    t.setdefault("kind", "ai")
+    t.setdefault("repeat", "daily")
+    t.setdefault("time", "07:00")
+    t.setdefault("days", [])
+    t.setdefault("enabled", True)
+    t.setdefault("created", int(time.time()))
+    if t["repeat"] == "weekly" and not t["days"]:
+        t["days"] = [(datetime.datetime.now().weekday() + 1) % 7]
+    if t["repeat"] == "once" and not t.get("date"):
+        t["date"] = datetime.date.today().isoformat()
+    t["next_run"] = int(task_next_run(t)) if t["enabled"] else 0
+    t["schedule"] = describe_schedule(t)
+    return t
+
+
+def searx_results(q, n=5):
+    base = load(CONFIG, {}).get("upstreams", {}).get("searx")
+    if not base:
+        return []
+    try:
+        url = base.rstrip("/") + "/search?" + urllib.parse.urlencode({"q": q, "format": "json"})
+        with urllib.request.urlopen(url, timeout=20) as r:
+            res = json.loads(r.read()).get("results", [])[:n]
+        return [{"title": x.get("title", ""), "url": x.get("url", ""), "content": x.get("content", "")[:400]} for x in res]
+    except Exception:
+        return []
+
+
+def run_task(uid, t):
+    """ينفّذ مهمة: تذكير = إشعار بس، ai = بحث (لو لازم) + الموديل + إشعار. ويحفظ النتيجة."""
+    u = find_user_by_id(uid)
+    if not u:
+        return None
+    text, sources = "", []
+    if t.get("kind") == "reminder":
+        text = t.get("prompt") or t.get("title", "")
+    else:
+        model = pick_local_model(t.get("model") or u.get("last_model", ""))
+        ctx = ""
+        if t.get("search"):
+            sources = searx_results(t.get("prompt") or t.get("title", ""))
+            if sources:
+                ctx = "\n\nنتائج بحث من النت (اليوم):\n" + "\n".join(
+                    "%d. %s — %s\n%s" % (i + 1, s["title"], s["url"], s["content"]) for i, s in enumerate(sources))
+        memory = "\n".join(i["text"] for i in mem_items(u) if i["cat"] in MEM_CORE)
+        prompt = ("أنت مساعد شخصي. هذي مهمة مجدولة طلبها المستخدم، نفّذها الحين ورد بالنتيجة مباشرة، "
+                  "مختصرة وواضحة، بنفس لغة الطلب ولهجته. اليوم %s.%s\n\nالمهمة: %s%s" % (
+                      datetime.date.today().isoformat(),
+                      ("\nعن المستخدم:\n" + memory) if memory else "", t.get("prompt") or t.get("title", ""), ctx))
+        try:
+            body = json.dumps({"model": model, "stream": False, "think": False,
+                               "messages": [{"role": "user", "content": prompt}],
+                               "options": {"num_ctx": 8192}}).encode()
+            base = load(CONFIG, {})["upstreams"]["ollama"].rstrip("/")
+            r = urllib.request.urlopen(urllib.request.Request(base + "/api/chat", data=body,
+                                                              headers={"Content-Type": "application/json"}), timeout=600)
+            text = json.loads(r.read()).get("message", {}).get("content", "").strip()
+        except Exception as e:
+            text = "ما قدرت أنفّذ المهمة: %s" % e
+        text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+    run = {"at": int(time.time()), "text": text[:6000], "sources": [{"title": s["title"], "url": s["url"]} for s in sources]}
+    path = _mem_file(uid, "task-" + re.sub(r"[^0-9a-f]", "", t["id"]))
+    runs = load(path, [])
+    runs.insert(0, run)
+    save(path, runs[:30])
+
+    def done(x):
+        for task in x.get("tasks", []):
+            if task["id"] == t["id"]:
+                task["last_run"] = run["at"]
+                task["last_text"] = text[:300]
+                if task.get("repeat") == "once":
+                    task["enabled"] = False
+                task["next_run"] = int(task_next_run(task)) if task.get("enabled") else 0
+    update_user(uid, done)
+    body = re.sub(r"[#*_`>]", "", text).strip()
+    send_push(uid, t.get("title") or "مهمة مجدولة", body[:180] + ("…" if len(body) > 180 else ""),
+              {"open": "task", "task": t["id"]})
+    return run
+
+
+def task_worker():
+    while True:
+        time.sleep(30)
+        now_ts = time.time()
+        for u in load(USERS, {"users": []})["users"]:
+            for t in u.get("tasks", []):
+                if t.get("enabled") and 0 < t.get("next_run", 0) <= now_ts and t.get("running_since", 0) < now_ts - 900:
+                    def mark(x, tid=t["id"]):
+                        for task in x.get("tasks", []):
+                            if task["id"] == tid:
+                                task["running_since"] = int(time.time())
+                                # الموعد الجاي على طول (عشان ما تنعاد لو تأخر التنفيذ)
+                                task["next_run"] = int(task_next_run(task, after=time.time() + 60)) if task.get("repeat") != "once" else 0
+                    update_user(u["id"], mark)
+                    threading.Thread(target=_run_task_safe, args=(u["id"], dict(t)), daemon=True).start()
+
+
+def _run_task_safe(uid, t):
+    try:
+        run_task(uid, t)
+    except Exception as e:
+        sys.stderr.write("task failed: %s\n" % e)
 
 
 # ── التعلّم بالخلفية ──
@@ -2369,6 +2870,7 @@ def main():
         threading.Thread(target=brief_worker, daemon=True).start()
         threading.Thread(target=embed_worker, daemon=True).start()
         threading.Thread(target=tidy_worker, daemon=True).start()
+        threading.Thread(target=task_worker, daemon=True).start()
         print("البوابة شغالة على %s:%d" % (host, port), flush=True)
         server.serve_forever()
 
