@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.14.3"
+VERSION = "1.14.4"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -2681,6 +2681,23 @@ def searx_results(q, n=5):
         return []
 
 
+def _good_url(link):
+    host = urllib.parse.urlsplit(link).hostname or ""
+    return link.lower().startswith(("http://", "https://")) and "." in host
+
+
+def clean_links(text, allowed):
+    """يشيل الروابط اللي الموديل اخترعها أو الناقصة (مثل http://go/...)، ويخلي العنوان بس."""
+    allowed = set(allowed)
+
+    def md(m):
+        title, link = m.group(1), m.group(2).strip()
+        return m.group(0) if _good_url(link) and (not allowed or link in allowed) else title
+    text = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", md, text)
+    # روابط مكتوبة بدون صيغة: نشيل الغلط منها
+    return re.sub(r"https?://[^\s)\]]+", lambda m: m.group(0) if _good_url(m.group(0)) and (not allowed or m.group(0) in allowed) else "", text)
+
+
 def run_task(uid, t):
     """ينفّذ مهمة: تذكير = إشعار بس، ai = بحث (لو لازم) + الموديل + إشعار. ويحفظ النتيجة."""
     u = find_user_by_id(uid)
@@ -2716,6 +2733,7 @@ def run_task(uid, t):
         except Exception as e:
             text = "ما قدرت أنفّذ المهمة: %s" % e
         text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+        text = clean_links(text, [x["url"] for x in sources])
     run = {"at": int(time.time()), "text": text[:6000], "sources": [{"title": s["title"], "url": s["url"]} for s in sources]}
     path = _mem_file(uid, "task-" + re.sub(r"[^0-9a-f]", "", t["id"]))
     runs = load(path, [])
