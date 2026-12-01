@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.14.1"
+VERSION = "1.14.3"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -2666,7 +2666,17 @@ def searx_results(q, n=5):
         url = base.rstrip("/") + "/search?" + urllib.parse.urlencode({"q": q, "format": "json"})
         with urllib.request.urlopen(url, timeout=20) as r:
             res = json.loads(r.read()).get("results", [])[:n]
-        return [{"title": x.get("title", ""), "url": x.get("url", ""), "content": x.get("content", "")[:400]} for x in res]
+        out = []
+        for x in res:
+            link = str(x.get("url", "")).strip()
+            if link.startswith("//"):
+                link = "https:" + link
+            host = urllib.parse.urlsplit(link).hostname or ""
+            # بس روابط كاملة (http/https ومعها دومين حقيقي)
+            if not link.lower().startswith(("http://", "https://")) or "." not in host:
+                continue
+            out.append({"title": x.get("title", "") or host, "url": link, "content": x.get("content", "")[:400]})
+        return out
     except Exception:
         return []
 
@@ -2689,9 +2699,12 @@ def run_task(uid, t):
                     "%d. %s — %s\n%s" % (i + 1, s["title"], s["url"], s["content"]) for i, s in enumerate(sources))
         memory = "\n".join(i["text"] for i in mem_items(u) if i["cat"] in MEM_CORE)
         prompt = ("أنت مساعد شخصي. هذي مهمة مجدولة طلبها المستخدم، نفّذها الحين ورد بالنتيجة مباشرة، "
-                  "مختصرة وواضحة، بنفس لغة الطلب ولهجته. اليوم %s.%s\n\nالمهمة: %s%s" % (
+                  "مختصرة وواضحة، بنفس لغة الطلب ولهجته. اليوم %s.%s\n\nالمهمة: %s%s%s" % (
                       datetime.date.today().isoformat(),
-                      ("\nعن المستخدم:\n" + memory) if memory else "", t.get("prompt") or t.get("title", ""), ctx))
+                      ("\nعن المستخدم:\n" + memory) if memory else "", t.get("prompt") or t.get("title", ""), ctx,
+                      ("\n\nمهم: أي شي تذكره من نتائج البحث حط رابطه جنبه بهذي الصيغة [العنوان](الرابط). "
+                       "لا تقول «رقم ٣» أو «الروابط اللي فوق»، المستخدم ما يشوف النتائج. ولا تخترع رابط مو موجود فوق.")
+                      if sources else ""))
         try:
             body = json.dumps({"model": model, "stream": False, "think": False,
                                "messages": [{"role": "user", "content": prompt}],
