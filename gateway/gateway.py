@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.14.4"
+VERSION = "1.14.6"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -2681,6 +2681,26 @@ def searx_results(q, n=5):
         return []
 
 
+def search_query(model, ask):
+    """يحوّل نص المهمة لكلمات بحث قصيرة (الجملة الطويلة ما ترجّع نتائج)."""
+    prompt = ("حوّل هذا الطلب لكلمات بحث قصيرة لمحرك بحث (٣ إلى ٨ كلمات). "
+              "لو الموضوع منتجات أو أخبار تقنية أو أسماء إنجليزية اكتبها بالإنجليزي، وإلا بلغة الطلب. "
+              "اكتب كلمات البحث بس، سطر واحد، بدون شرح ولا علامات تنصيص.\n\nالطلب: " + ask)
+    try:
+        body = json.dumps({"model": model, "stream": False, "think": False,
+                           "messages": [{"role": "user", "content": prompt}],
+                           "options": {"num_ctx": 2048, "temperature": 0}}).encode()
+        base = load(CONFIG, {})["upstreams"]["ollama"].rstrip("/")
+        r = urllib.request.urlopen(urllib.request.Request(base + "/api/chat", data=body,
+                                                          headers={"Content-Type": "application/json"}), timeout=120)
+        q = json.loads(r.read()).get("message", {}).get("content", "")
+        q = re.sub(r"<think>.*?</think>", "", q, flags=re.S).strip().splitlines()
+        q = re.sub(r"[\"'«»`*]", "", q[0] if q else "").strip()
+        return q[:150] if 2 <= len(q) else ask
+    except Exception:
+        return ask
+
+
 def _good_url(link):
     host = urllib.parse.urlsplit(link).hostname or ""
     return link.lower().startswith(("http://", "https://")) and "." in host
@@ -2692,10 +2712,10 @@ def clean_links(text, allowed):
 
     def md(m):
         title, link = m.group(1), m.group(2).strip()
-        return m.group(0) if _good_url(link) and (not allowed or link in allowed) else title
+        return m.group(0) if _good_url(link) and link in allowed else title
     text = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", md, text)
     # روابط مكتوبة بدون صيغة: نشيل الغلط منها
-    return re.sub(r"https?://[^\s)\]]+", lambda m: m.group(0) if _good_url(m.group(0)) and (not allowed or m.group(0) in allowed) else "", text)
+    return re.sub(r"https?://[^\s)\]]+", lambda m: m.group(0) if _good_url(m.group(0)) and m.group(0) in allowed else "", text)
 
 
 def run_task(uid, t):
@@ -2710,7 +2730,11 @@ def run_task(uid, t):
         model = pick_local_model(t.get("model") or u.get("last_model", ""))
         ctx = ""
         if t.get("search"):
-            sources = searx_results(t.get("prompt") or t.get("title", ""))
+            ask = t.get("prompt") or t.get("title", "")
+            q = search_query(model, ask)
+            sources = searx_results(q) if q else []
+            if not sources and q != ask:
+                sources = searx_results(ask)
             if sources:
                 ctx = "\n\nنتائج بحث من النت (اليوم):\n" + "\n".join(
                     "%d. %s — %s\n%s" % (i + 1, s["title"], s["url"], s["content"]) for i, s in enumerate(sources))
@@ -2721,7 +2745,7 @@ def run_task(uid, t):
                       ("\nعن المستخدم:\n" + memory) if memory else "", t.get("prompt") or t.get("title", ""), ctx,
                       ("\n\nمهم: أي شي تذكره من نتائج البحث حط رابطه جنبه بهذي الصيغة [العنوان](الرابط). "
                        "لا تقول «رقم ٣» أو «الروابط اللي فوق»، المستخدم ما يشوف النتائج. ولا تخترع رابط مو موجود فوق.")
-                      if sources else ""))
+                      if sources else "\n\nمهم: ما عندك نتائج بحث، فلا تكتب أي رابط أبد."))
         try:
             body = json.dumps({"model": model, "stream": False, "think": False,
                                "messages": [{"role": "user", "content": prompt}],
