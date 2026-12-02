@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.16.0"
+VERSION = "1.17.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -406,6 +406,8 @@ class Gateway(BaseHTTPRequestHandler):
                 return self.tts_api(u, method)
             if path == "/gateway/video" or path.startswith("/gateway/video/"):
                 return self.video_api(u, method, path)
+            if path == "/gateway/audio" and method == "POST":
+                return self.audio_upload(u)
             if path.startswith("/gateway/jobs/"):
                 return self.job_api(u, method, path)
             if path == "/gateway/pair-code" and method == "POST":
@@ -737,6 +739,36 @@ class Gateway(BaseHTTPRequestHandler):
         if not re.match(r"^https?://\S+$", url):
             return self.error(400, "الرابط غلط.")
         return self.reply(200, video_public(start_video(url)))
+
+    # ── مقطع صوتي أو فيديو من الجوال (فويس واتساب، mp3، تسجيل…): Whisper يسمعه ──
+    def audio_upload(self, u):
+        if not has(u, "chat"):
+            return self.error(403, "ما عندك صلاحية.")
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0:
+            return self.error(400, "الملف فاضي.")
+        if n > MEDIA_MAX_UPLOAD:
+            return self.error(413, "الملف كبير مرة (الحد %d MB)." % (MEDIA_MAX_UPLOAD // (1024 * 1024)))
+        name = urllib.parse.unquote(self.headers.get("X-Filename", "") or "audio")[:120]
+        ext = (os.path.splitext(name)[1] or ".bin").lower()[:8]
+        if not re.match(r"^\.[a-z0-9]+$", ext):
+            ext = ".bin"
+        os.makedirs(MEMDIR, exist_ok=True)
+        digest = hashlib.sha1()
+        tmp = os.path.join(MEMDIR, "upload-%s%s" % (secrets.token_hex(8), ext))
+        left = n
+        with open(tmp, "wb") as f:
+            while left > 0:
+                chunk = self.rfile.read(min(left, 1 << 20))
+                if not chunk:
+                    break
+                digest.update(chunk)
+                f.write(chunk)
+                left -= len(chunk)
+        if left > 0:
+            os.remove(tmp)
+            return self.error(400, "الملف ما وصل كامل.")
+        return self.reply(200, video_public(start_file(tmp, digest.hexdigest()[:16], name)))
 
     # ── صوت القراءة الطبيعي: يمرّر لخادم الصوت على الماك (mac-setup/tts) ──
     def tts_api(self, u, method):
@@ -2728,7 +2760,7 @@ def whisper_python():
 
 
 def video_public(job):
-    keys = ("id", "status", "progress", "duration", "language", "context", "error", "video", "frames", "heard", "photos")
+    keys = ("id", "status", "progress", "duration", "language", "context", "error", "video", "frames", "heard", "photos", "name")
     return {k: job.get(k) for k in keys if job.get(k) is not None}
 
 
@@ -2760,6 +2792,24 @@ def tweet_media(url):
     return {"video": v.get("url"), "duration": float(v.get("duration") or 0), "photos": photos}
 
 
+MEDIA_MAX_UPLOAD = 300 * 1024 * 1024
+
+
+def start_file(path, key, name):
+    """ملف رفعه الجوال: نفس شغل الفيديو بس من الماك نفسه (بدون تنزيل)."""
+    cache = os.path.join(MEMDIR, "video-%s.json" % key)
+    old = VIDEO_JOBS.get(key)
+    if (old and old.get("status") != "error") or (os.path.exists(cache) and load(cache, {}).get("status") == "done"):
+        os.remove(path)
+        if not old or old.get("status") == "error":
+            VIDEO_JOBS[key] = load(cache, {})
+        return VIDEO_JOBS[key]
+    job = {"id": key, "status": "queued", "file": path, "name": name, "at": int(time.time())}
+    VIDEO_JOBS[key] = job
+    threading.Thread(target=video_worker, args=(job, cache), daemon=True).start()
+    return job
+
+
 def start_video(url):
     key = hashlib.sha1(url.split("?")[0].encode()).hexdigest()[:16]
     cache = os.path.join(MEMDIR, "video-%s.json" % key)
@@ -2784,13 +2834,18 @@ def video_worker(job, cache):
             os.makedirs(work, exist_ok=True)
             run_video(job, work)
             job["status"] = "done"
-            save(cache, {k: v for k, v in job.items() if k != "url"})
+            save(cache, {k: v for k, v in job.items() if k not in ("url", "file")})
     except Exception as e:
         job["status"] = "error"
         job["error"] = str(e) if isinstance(e, VideoError) else "ما قدرت أفتح الفيديو."
         sys.stderr.write("video failed: %r\n" % e)
     finally:
         shutil.rmtree(work, ignore_errors=True)
+        if job.get("file"):
+            try:
+                os.remove(job["file"])
+            except OSError:
+                pass
         # ننظف الطلبات القديمة من الذاكرة
         for k in [k for k, j in VIDEO_JOBS.items() if time.time() - j.get("at", 0) > 6 * 3600]:
             VIDEO_JOBS.pop(k, None)
@@ -2801,6 +2856,10 @@ class VideoError(Exception):
 
 
 def run_video(job, work):
+    if job.get("file"):
+        job["video"] = True
+        job["context"] = "\n\n".join(video_parts(job, work, None, 0, local=job["file"]))
+        return
     url = job["url"]
     host = (urllib.parse.urlsplit(url).hostname or "").lower()
     src, duration, photos = url, 0, []
@@ -2848,15 +2907,21 @@ def photo_parts(job, photos):
     return ["الصور في التغريدة (%d):\n%s" % (len(images), desc.strip())] if desc.strip() else []
 
 
-def video_parts(job, work, src, duration):
+def video_parts(job, work, src, duration, local=None):
     ffmpeg, ffprobe = tool_path("ffmpeg"), tool_path("ffprobe")
     if not ffmpeg or not ffprobe:
         raise VideoError("الماك يحتاج ffmpeg: شغّل mac-setup/whisper/install-whisper.sh")
     if duration and duration > VIDEO_MAX_SEC:
         raise VideoError("الفيديو أطول من %d دقيقة." % (VIDEO_MAX_SEC // 60))
 
-    job["status"] = "downloading"
-    path = os.path.join(work, "video.mp4")
+    path = local or os.path.join(work, "video.mp4")
+    if not local:
+        job["status"] = "downloading"
+        download(src, path)
+    return media_parts(job, work, path, duration, ffmpeg, ffprobe)
+
+
+def download(src, path):
     req = urllib.request.Request(src, headers={"User-Agent": "Mozilla/5.0 Mosaadi"})
     with urllib.request.urlopen(req, timeout=60) as r, open(path, "wb") as f:
         total = 0
@@ -2869,12 +2934,16 @@ def video_parts(job, work, src, duration):
                 raise VideoError("الفيديو كبير مرة.")
             f.write(chunk)
 
+
+def media_parts(job, work, path, duration, ffmpeg, ffprobe):
     probe = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration:stream=codec_type",
                             "-of", "json", path], capture_output=True, text=True, timeout=60)
     info = json.loads(probe.stdout or "{}")
     duration = float((info.get("format") or {}).get("duration") or duration or 0)
     if duration > VIDEO_MAX_SEC:
-        raise VideoError("الفيديو أطول من %d دقيقة." % (VIDEO_MAX_SEC // 60))
+        raise VideoError("المقطع أطول من %d دقيقة." % (VIDEO_MAX_SEC // 60))
+    if not duration:
+        raise VideoError("ما قدرت أفتح الملف (مو صوت ولا فيديو؟).")
     job["duration"] = round(duration, 1)
     kinds = {s.get("codec_type") for s in info.get("streams", [])}
 
@@ -2931,11 +3000,14 @@ def video_parts(job, work, src, duration):
     if not segments and not scenes:
         if not py:
             raise VideoError("سماع الفيديو مو مركّب على الماك: شغّل mac-setup/whisper/install-whisper.sh")
+        if "video" not in kinds:
+            raise VideoError("ما لقيت كلام في المقطع.")
         raise VideoError("ما لقيت كلام في الفيديو، وما عندك موديل يقرأ الصور عشان أشوف اللقطات.")
 
     names = {"ar": "عربي", "en": "إنجليزي", "fr": "فرنسي", "tr": "تركي", "es": "إسباني", "de": "ألماني",
              "hi": "هندي", "ur": "أوردو", "fa": "فارسي", "ru": "روسي", "ja": "ياباني", "zh": "صيني", "ko": "كوري"}
-    parts = ["فيديو مدته %s." % fmt_clock(duration)]
+    what = "فيديو" if "video" in kinds and job.get("frames") else ("مقطع صوتي" if "video" not in kinds else "فيديو")
+    parts = ["%s مدته %s." % (what, fmt_clock(duration))]
     if segments:
         lines, size = [], 0
         for sg in segments:
@@ -2945,9 +3017,9 @@ def video_parts(job, work, src, duration):
                 lines.append("…(باقي الكلام انقطع لأنه طويل)")
                 break
             lines.append(line)
-        parts.append("الكلام في الفيديو (%s):\n%s" % (names.get(language, language or "غير معروف"), "\n".join(lines)))
+        parts.append("الكلام في المقطع (%s):\n%s" % (names.get(language, language or "غير معروف"), "\n".join(lines)))
     else:
-        parts.append("ما فيه كلام مسموع في الفيديو.")
+        parts.append("ما فيه كلام مسموع في المقطع.")
     if scenes:
         parts.append("اللي يظهر في لقطات من الفيديو:\n" + scenes.strip())
     return parts
