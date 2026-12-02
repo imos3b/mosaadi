@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.14.6"
+VERSION = "1.15.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -404,6 +404,8 @@ class Gateway(BaseHTTPRequestHandler):
                 return self.extract_api(u)
             if path == "/gateway/tts":
                 return self.tts_api(u, method)
+            if path == "/gateway/video" or path.startswith("/gateway/video/"):
+                return self.video_api(u, method, path)
             if path.startswith("/gateway/jobs/"):
                 return self.job_api(u, method, path)
             if path == "/gateway/pair-code" and method == "POST":
@@ -716,6 +718,25 @@ class Gateway(BaseHTTPRequestHandler):
             threading.Thread(target=_run_task_safe, args=(u["id"], dict(task)), daemon=True).start()
             return self.reply(200, {"started": True})
         return self.error(404, "مو موجود.")
+
+    # ── سماع الفيديو: ينزّل فيديو التغريدة ويسمعه (Whisper) ويشوف لقطات منه ──
+    def video_api(self, u, method, path):
+        if not has(u, "chat"):
+            return self.error(403, "ما عندك صلاحية.")
+        if method == "GET" and path == "/gateway/video":
+            return self.reply(200, {"available": bool(whisper_python()), "ffmpeg": bool(tool_path("ffmpeg"))})
+        if method == "GET":
+            job = VIDEO_JOBS.get(path.rsplit("/", 1)[-1])
+            if not job:
+                return self.error(404, "ما لقيت الطلب.")
+            return self.reply(200, video_public(job))
+        if method != "POST":
+            return self.error(405, "طريقة غلط.")
+        req = json.loads(self.body() or b"{}")
+        url = str(req.get("url", "")).strip()
+        if not re.match(r"^https?://\S+$", url):
+            return self.error(400, "الرابط غلط.")
+        return self.reply(200, video_public(start_video(url)))
 
     # ── صوت القراءة الطبيعي: يمرّر لخادم الصوت على الماك (mac-setup/tts) ──
     def tts_api(self, u, method):
@@ -2679,6 +2700,264 @@ def searx_results(q, n=5):
         return out
     except Exception:
         return []
+
+
+# ── سماع الفيديو ──
+VIDEO_JOBS = {}
+VIDEO_LOCK = threading.Lock()          # فيديو واحد بالمرة (الماك واحد)
+VIDEO_MAX_SEC = 20 * 60
+VIDEO_MAX_BYTES = 600 * 1024 * 1024
+WHISPER_MODEL = "mlx-community/whisper-large-v3-turbo"
+WHISPER_SCRIPT = r"""
+import sys, json, mlx_whisper
+r = mlx_whisper.transcribe(sys.argv[1], path_or_hf_repo=sys.argv[2], verbose=True,
+                           condition_on_previous_text=False)
+segs = [{"start": round(s["start"], 1), "end": round(s["end"], 1), "text": s["text"].strip()} for s in r.get("segments", [])]
+print("@@JSON@@" + json.dumps({"language": r.get("language"), "segments": segs}, ensure_ascii=False), flush=True)
+"""
+
+
+def tool_path(name):
+    return shutil.which(name) or next((p for p in ("/opt/homebrew/bin/" + name, "/usr/local/bin/" + name)
+                                       if os.path.exists(p)), None)
+
+
+def whisper_python():
+    p = os.path.expanduser("~/Library/Application Support/Mosaadi-Whisper/venv/bin/python")
+    return p if os.path.exists(p) else None
+
+
+def video_public(job):
+    keys = ("id", "status", "progress", "duration", "language", "context", "error", "video", "frames", "heard")
+    return {k: job.get(k) for k in keys if job.get(k) is not None}
+
+
+def fmt_clock(sec):
+    sec = int(sec or 0)
+    return "%d:%02d:%02d" % (sec // 3600, sec % 3600 // 60, sec % 60) if sec >= 3600 else "%d:%02d" % (sec // 60, sec % 60)
+
+
+def tweet_video(url):
+    """يرجع (رابط ملف الفيديو، المدة) من رابط تغريدة، أو None لو ما فيها فيديو."""
+    m = re.search(r"/status(?:es)?/(\d+)", url)
+    if not m:
+        return None
+    req = urllib.request.Request("https://api.fxtwitter.com/status/" + m.group(1), headers={"User-Agent": "Mosaadi"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        t = json.loads(r.read()).get("tweet") or {}
+    vids = (t.get("media") or {}).get("videos") or []
+    if not vids:
+        q = t.get("quote") or {}
+        vids = (q.get("media") or {}).get("videos") or []
+    if not vids:
+        return None
+    v = vids[0]
+    return v.get("url"), float(v.get("duration") or 0)
+
+
+def start_video(url):
+    key = hashlib.sha1(url.split("?")[0].encode()).hexdigest()[:16]
+    cache = os.path.join(MEMDIR, "video-%s.json" % key)
+    old = VIDEO_JOBS.get(key)
+    if old and old.get("status") not in ("error",):
+        return old
+    if os.path.exists(cache):
+        job = load(cache, {})
+        if job.get("status") == "done":
+            VIDEO_JOBS[key] = job
+            return job
+    job = {"id": key, "status": "queued", "url": url, "at": int(time.time())}
+    VIDEO_JOBS[key] = job
+    threading.Thread(target=video_worker, args=(job, cache), daemon=True).start()
+    return job
+
+
+def video_worker(job, cache):
+    work = os.path.join(MEMDIR, "video-tmp-" + job["id"])
+    try:
+        with VIDEO_LOCK:
+            os.makedirs(work, exist_ok=True)
+            run_video(job, work)
+            job["status"] = "done"
+            save(cache, {k: v for k, v in job.items() if k != "url"})
+    except Exception as e:
+        job["status"] = "error"
+        job["error"] = str(e) if isinstance(e, VideoError) else "ما قدرت أفتح الفيديو."
+        sys.stderr.write("video failed: %r\n" % e)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        # ننظف الطلبات القديمة من الذاكرة
+        for k in [k for k, j in VIDEO_JOBS.items() if time.time() - j.get("at", 0) > 6 * 3600]:
+            VIDEO_JOBS.pop(k, None)
+
+
+class VideoError(Exception):
+    pass
+
+
+def run_video(job, work):
+    ffmpeg, ffprobe = tool_path("ffmpeg"), tool_path("ffprobe")
+    if not ffmpeg or not ffprobe:
+        raise VideoError("الماك يحتاج ffmpeg: شغّل mac-setup/whisper/install-whisper.sh")
+    url = job["url"]
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    src, duration = url, 0
+    if host.endswith("x.com") or host.endswith("twitter.com"):
+        job["status"] = "downloading"
+        found = tweet_video(url)
+        if not found:
+            job["video"] = False
+            raise VideoError("التغريدة ما فيها فيديو.")
+        src, duration = found
+    job["video"] = True
+    if duration and duration > VIDEO_MAX_SEC:
+        raise VideoError("الفيديو أطول من %d دقيقة." % (VIDEO_MAX_SEC // 60))
+
+    job["status"] = "downloading"
+    path = os.path.join(work, "video.mp4")
+    req = urllib.request.Request(src, headers={"User-Agent": "Mozilla/5.0 Mosaadi"})
+    with urllib.request.urlopen(req, timeout=60) as r, open(path, "wb") as f:
+        total = 0
+        while True:
+            chunk = r.read(1 << 20)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > VIDEO_MAX_BYTES:
+                raise VideoError("الفيديو كبير مرة.")
+            f.write(chunk)
+
+    probe = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration:stream=codec_type",
+                            "-of", "json", path], capture_output=True, text=True, timeout=60)
+    info = json.loads(probe.stdout or "{}")
+    duration = float((info.get("format") or {}).get("duration") or duration or 0)
+    if duration > VIDEO_MAX_SEC:
+        raise VideoError("الفيديو أطول من %d دقيقة." % (VIDEO_MAX_SEC // 60))
+    job["duration"] = round(duration, 1)
+    kinds = {s.get("codec_type") for s in info.get("streams", [])}
+
+    # ١) الكلام
+    segments, language = [], None
+    py = whisper_python()
+    if "audio" in kinds and py:
+        job["status"] = "listening"
+        job["progress"] = 0
+        wav = os.path.join(work, "audio.wav")
+        subprocess.run([ffmpeg, "-y", "-v", "error", "-i", path, "-vn", "-ac", "1", "-ar", "16000", wav],
+                       check=True, timeout=600)
+        proc = subprocess.Popen([py, "-u", "-c", WHISPER_SCRIPT, wav, WHISPER_MODEL],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        out = None
+        deadline = time.time() + max(600, duration * 3)
+        for line in proc.stdout:
+            if line.startswith("@@JSON@@"):
+                out = json.loads(line[8:])
+                continue
+            m = re.search(r"-->\s*(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)\]", line)
+            if m:
+                job["progress"] = round(int(m.group(1) or 0) * 3600 + int(m.group(2)) * 60 + float(m.group(3)), 1)
+            if time.time() > deadline:
+                proc.kill()
+                raise VideoError("سماع الفيديو طوّل مرة.")
+        proc.wait(timeout=30)
+        if out:
+            segments, language = out.get("segments", []), out.get("language")
+        job["heard"] = bool(segments)
+    job["language"] = language
+
+    # ٢) اللقطات (لو عندك موديل يقرأ صور)
+    scenes = ""
+    vision = vision_model()
+    if "video" in kinds and vision:
+        job["status"] = "watching"
+        n = 4 if duration <= 60 else 6
+        images = []
+        for i in range(n):
+            t = duration * (i + 0.5) / n
+            jpg = os.path.join(work, "f%d.jpg" % i)
+            subprocess.run([ffmpeg, "-y", "-v", "error", "-ss", "%.2f" % t, "-i", path, "-frames:v", "1",
+                            "-vf", "scale=640:-2", "-q:v", "4", jpg], timeout=120)
+            if os.path.exists(jpg):
+                with open(jpg, "rb") as f:
+                    images.append(base64.b64encode(f.read()).decode())
+        if images:
+            prompt = ("هذي %d لقطات بالترتيب من فيديو مدته %s. صف باختصار وش يظهر في كل لقطة "
+                      "(سطر لكل لقطة)، وانقل أي كتابة واضحة على الشاشة كما هي." % (len(images), fmt_clock(duration)))
+            scenes = ollama_once(vision, prompt, images, timeout=600)
+            job["frames"] = len(images)
+
+    if not segments and not scenes:
+        if not py:
+            raise VideoError("سماع الفيديو مو مركّب على الماك: شغّل mac-setup/whisper/install-whisper.sh")
+        raise VideoError("ما لقيت كلام في الفيديو، وما عندك موديل يقرأ الصور عشان أشوف اللقطات.")
+
+    names = {"ar": "عربي", "en": "إنجليزي", "fr": "فرنسي", "tr": "تركي", "es": "إسباني", "de": "ألماني",
+             "hi": "هندي", "ur": "أوردو", "fa": "فارسي", "ru": "روسي", "ja": "ياباني", "zh": "صيني", "ko": "كوري"}
+    parts = ["فيديو مدته %s." % fmt_clock(duration)]
+    if segments:
+        lines, size = [], 0
+        for sg in segments:
+            line = "[%s] %s" % (fmt_clock(sg["start"]), sg["text"])
+            size += len(line)
+            if size > 16000:
+                lines.append("…(باقي الكلام انقطع لأنه طويل)")
+                break
+            lines.append(line)
+        parts.append("الكلام في الفيديو (%s):\n%s" % (names.get(language, language or "غير معروف"), "\n".join(lines)))
+    else:
+        parts.append("ما فيه كلام مسموع في الفيديو.")
+    if scenes:
+        parts.append("اللي يظهر في لقطات من الفيديو:\n" + scenes.strip())
+    job["context"] = "\n\n".join(parts)
+
+
+_VISION = {"at": 0, "model": None}
+
+
+def vision_model():
+    """موديل محلي يقرأ صور (Ollama capabilities فيها vision). نحفظ الجواب ١٠ دقايق."""
+    if time.time() - _VISION["at"] < 600:
+        return _VISION["model"]
+    base = load(CONFIG, {})["upstreams"]["ollama"].rstrip("/")
+    found = None
+    try:
+        with urllib.request.urlopen(base + "/api/tags", timeout=10) as r:
+            names = [m["name"] for m in json.loads(r.read()).get("models", [])]
+        for name in names:
+            if is_embed_model(name):
+                continue
+            body = json.dumps({"model": name}).encode()
+            req = urllib.request.Request(base + "/api/show", data=body, headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                if "vision" in (json.loads(r.read()).get("capabilities") or []):
+                    found = name
+                    break
+    except Exception:
+        pass
+    _VISION.update(at=time.time(), model=found)
+    return found
+
+
+def ollama_once(model, prompt, images=None, timeout=300):
+    base = load(CONFIG, {})["upstreams"]["ollama"].rstrip("/")
+    msg = {"role": "user", "content": prompt}
+    if images:
+        msg["images"] = images
+    body = json.dumps({"model": model, "stream": False, "think": False, "messages": [msg],
+                       "options": {"num_ctx": 8192}}).encode()
+    req = urllib.request.Request(base + "/api/chat", data=body, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            text = json.loads(r.read()).get("message", {}).get("content", "")
+    except urllib.error.HTTPError as e:
+        if e.code != 400:
+            raise
+        # موديل ما يقبل think: نعيد بدونه
+        body = json.dumps({"model": model, "stream": False, "messages": [msg], "options": {"num_ctx": 8192}}).encode()
+        req = urllib.request.Request(base + "/api/chat", data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            text = json.loads(r.read()).get("message", {}).get("content", "")
+    return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
 
 
 def search_query(model, ask):
