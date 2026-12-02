@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.17.0"
+VERSION = "1.17.1"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -2837,7 +2837,7 @@ def video_worker(job, cache):
             save(cache, {k: v for k, v in job.items() if k not in ("url", "file")})
     except Exception as e:
         job["status"] = "error"
-        job["error"] = str(e) if isinstance(e, VideoError) else "ما قدرت أفتح الفيديو."
+        job["error"] = str(e) if isinstance(e, VideoError) else ("صار خطأ على الماك: %s" % e)[:200]
         sys.stderr.write("video failed: %r\n" % e)
     finally:
         shutil.rmtree(work, ignore_errors=True)
