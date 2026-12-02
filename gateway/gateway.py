@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.17.1"
+VERSION = "1.17.2"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -2811,7 +2811,7 @@ def start_file(path, key, name):
 
 
 def start_video(url):
-    key = hashlib.sha1(url.split("?")[0].encode()).hexdigest()[:16]
+    key = hashlib.sha1((url.split("?")[0] + "#v2").encode()).hexdigest()[:16]   # v2: نسخ نص الصور كامل
     cache = os.path.join(MEMDIR, "video-%s.json" % key)
     old = VIDEO_JOBS.get(key)
     if old and old.get("status") not in ("error",):
@@ -2900,10 +2900,13 @@ def photo_parts(job, photos):
             sys.stderr.write("photo failed: %r\n" % e)
     if not images:
         raise VideoError("ما قدرت أنزّل صور التغريدة.")
-    prompt = ("هذي %s من تغريدة. صف كل صورة باختصار (سطر أو سطرين لكل صورة)، "
-              "وانقل أي كتابة واضحة فيها كما هي بلغتها (عناوين، أرقام، جداول، لقطات شاشة)."
+    prompt = ("هذي %s من تغريدة. لكل صورة:\n"
+              "١) سطر واحد يوصف وش هي.\n"
+              "٢) لو فيها كتابة (بيان، خبر، لقطة شاشة، جدول، إعلان): انسخ النص كامل حرف بحرف بلغته، "
+              "من أوله لآخره، بدون تلخيص ولا اختصار ولا تعليق، وانتبه للأرقام والتواريخ والأسماء.\n"
+              "لو ما فيها كتابة، اكتفِ بالوصف."
               % ("صورة واحدة" if len(images) == 1 else "%d صور بالترتيب" % len(images)))
-    desc = ollama_once(vision, prompt, images, timeout=600)
+    desc = ollama_once(vision, prompt, images, timeout=900, predict=6000)
     return ["الصور في التغريدة (%d):\n%s" % (len(images), desc.strip())] if desc.strip() else []
 
 
@@ -3052,13 +3055,14 @@ def vision_model():
     return found
 
 
-def ollama_once(model, prompt, images=None, timeout=300):
+def ollama_once(model, prompt, images=None, timeout=300, predict=-1):
     base = load(CONFIG, {})["upstreams"]["ollama"].rstrip("/")
     msg = {"role": "user", "content": prompt}
     if images:
         msg["images"] = images
+    opts = {"num_ctx": 12288, "num_predict": predict, "temperature": 0}
     body = json.dumps({"model": model, "stream": False, "think": False, "messages": [msg],
-                       "options": {"num_ctx": 8192}}).encode()
+                       "options": opts}).encode()
     req = urllib.request.Request(base + "/api/chat", data=body, headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -3067,7 +3071,7 @@ def ollama_once(model, prompt, images=None, timeout=300):
         if e.code != 400:
             raise
         # موديل ما يقبل think: نعيد بدونه
-        body = json.dumps({"model": model, "stream": False, "messages": [msg], "options": {"num_ctx": 8192}}).encode()
+        body = json.dumps({"model": model, "stream": False, "messages": [msg], "options": opts}).encode()
         req = urllib.request.Request(base + "/api/chat", data=body, headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=timeout) as r:
             text = json.loads(r.read()).get("message", {}).get("content", "")
