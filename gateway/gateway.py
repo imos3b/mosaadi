@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.15.1"
+VERSION = "1.16.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -2728,7 +2728,7 @@ def whisper_python():
 
 
 def video_public(job):
-    keys = ("id", "status", "progress", "duration", "language", "context", "error", "video", "frames", "heard")
+    keys = ("id", "status", "progress", "duration", "language", "context", "error", "video", "frames", "heard", "photos")
     return {k: job.get(k) for k in keys if job.get(k) is not None}
 
 
@@ -2737,22 +2737,27 @@ def fmt_clock(sec):
     return "%d:%02d:%02d" % (sec // 3600, sec % 3600 // 60, sec % 60) if sec >= 3600 else "%d:%02d" % (sec // 60, sec % 60)
 
 
-def tweet_video(url):
-    """يرجع (رابط ملف الفيديو، المدة) من رابط تغريدة، أو None لو ما فيها فيديو."""
+def tweet_media(url):
+    """من رابط تغريدة: {"video": رابط أو None, "duration": ثواني, "photos": [روابط]}، أو None لو ما فيها شي."""
     m = re.search(r"/status(?:es)?/(\d+)", url)
     if not m:
         return None
     req = urllib.request.Request("https://api.fxtwitter.com/status/" + m.group(1), headers={"User-Agent": "Mosaadi"})
     with urllib.request.urlopen(req, timeout=20) as r:
         t = json.loads(r.read()).get("tweet") or {}
-    def videos(m):
-        m = m or {}
-        return m.get("videos") or [x for x in (m.get("all") or []) if x.get("type") in ("video", "gif")]
-    vids = videos(t.get("media")) or videos((t.get("quote") or {}).get("media"))
-    if not vids:
+
+    # FxTwitter أحياناً يحط الوسائط في media.all بس (type = video/gif/photo)
+    def pick(media, kinds, key):
+        media = media or {}
+        return media.get(key) or [x for x in (media.get("all") or []) if x.get("type") in kinds]
+
+    medias = [t.get("media"), (t.get("quote") or {}).get("media")]
+    vids = next((v for v in (pick(md, ("video", "gif"), "videos") for md in medias) if v), [])
+    photos = [p.get("url") for md in medias for p in pick(md, ("photo",), "photos") if p.get("url")][:4]
+    if not vids and not photos:
         return None
-    v = vids[0]
-    return v.get("url"), float(v.get("duration") or 0)
+    v = vids[0] if vids else {}
+    return {"video": v.get("url"), "duration": float(v.get("duration") or 0), "photos": photos}
 
 
 def start_video(url):
@@ -2796,20 +2801,57 @@ class VideoError(Exception):
 
 
 def run_video(job, work):
+    url = job["url"]
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    src, duration, photos = url, 0, []
+    if host.endswith("x.com") or host.endswith("twitter.com"):
+        job["status"] = "downloading"
+        found = tweet_media(url)
+        if not found:
+            job["video"] = False
+            raise VideoError("التغريدة ما فيها فيديو ولا صور.")
+        src, duration, photos = found["video"], found["duration"], found["photos"]
+    job["video"] = True
+    parts = []
+    if src:
+        parts += video_parts(job, work, src, duration)
+    if photos:
+        parts += photo_parts(job, photos)
+    job["context"] = "\n\n".join(parts)
+
+
+def photo_parts(job, photos):
+    """ينزّل صور التغريدة وموديل يقرأ الصور يوصفها وينقل الكتابة اللي فيها."""
+    vision = vision_model()
+    if not vision:
+        if job.get("duration"):
+            return ["(التغريدة فيها %d صورة، بس ما عندي موديل يقرأ الصور)" % len(photos)]
+        raise VideoError("أحتاج موديل يقرأ الصور على الماك: ollama pull gemma3:12b")
+    job["status"] = "looking"
+    job["photos"] = len(photos)
+    images = []
+    for link in photos:
+        try:
+            req = urllib.request.Request(link, headers={"User-Agent": "Mozilla/5.0 Mosaadi"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                data = r.read(15 * 1024 * 1024 + 1)
+            if len(data) <= 15 * 1024 * 1024:
+                images.append(base64.b64encode(data).decode())
+        except Exception as e:
+            sys.stderr.write("photo failed: %r\n" % e)
+    if not images:
+        raise VideoError("ما قدرت أنزّل صور التغريدة.")
+    prompt = ("هذي %s من تغريدة. صف كل صورة باختصار (سطر أو سطرين لكل صورة)، "
+              "وانقل أي كتابة واضحة فيها كما هي بلغتها (عناوين، أرقام، جداول، لقطات شاشة)."
+              % ("صورة واحدة" if len(images) == 1 else "%d صور بالترتيب" % len(images)))
+    desc = ollama_once(vision, prompt, images, timeout=600)
+    return ["الصور في التغريدة (%d):\n%s" % (len(images), desc.strip())] if desc.strip() else []
+
+
+def video_parts(job, work, src, duration):
     ffmpeg, ffprobe = tool_path("ffmpeg"), tool_path("ffprobe")
     if not ffmpeg or not ffprobe:
         raise VideoError("الماك يحتاج ffmpeg: شغّل mac-setup/whisper/install-whisper.sh")
-    url = job["url"]
-    host = (urllib.parse.urlsplit(url).hostname or "").lower()
-    src, duration = url, 0
-    if host.endswith("x.com") or host.endswith("twitter.com"):
-        job["status"] = "downloading"
-        found = tweet_video(url)
-        if not found:
-            job["video"] = False
-            raise VideoError("التغريدة ما فيها فيديو.")
-        src, duration = found
-    job["video"] = True
     if duration and duration > VIDEO_MAX_SEC:
         raise VideoError("الفيديو أطول من %d دقيقة." % (VIDEO_MAX_SEC // 60))
 
@@ -2908,7 +2950,7 @@ def run_video(job, work):
         parts.append("ما فيه كلام مسموع في الفيديو.")
     if scenes:
         parts.append("اللي يظهر في لقطات من الفيديو:\n" + scenes.strip())
-    job["context"] = "\n\n".join(parts)
+    return parts
 
 
 _VISION = {"at": 0, "model": None}
