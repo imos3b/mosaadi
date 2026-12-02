@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.15.0"
+VERSION = "1.15.1"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -2745,10 +2745,10 @@ def tweet_video(url):
     req = urllib.request.Request("https://api.fxtwitter.com/status/" + m.group(1), headers={"User-Agent": "Mosaadi"})
     with urllib.request.urlopen(req, timeout=20) as r:
         t = json.loads(r.read()).get("tweet") or {}
-    vids = (t.get("media") or {}).get("videos") or []
-    if not vids:
-        q = t.get("quote") or {}
-        vids = (q.get("media") or {}).get("videos") or []
+    def videos(m):
+        m = m or {}
+        return m.get("videos") or [x for x in (m.get("all") or []) if x.get("type") in ("video", "gif")]
+    vids = videos(t.get("media")) or videos((t.get("quote") or {}).get("media"))
     if not vids:
         return None
     v = vids[0]
