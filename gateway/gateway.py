@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.17.2"
+VERSION = "1.18.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -2855,10 +2855,23 @@ class VideoError(Exception):
     pass
 
 
+def is_image(path):
+    with open(path, "rb") as f:
+        head = f.read(16)
+    return (head.startswith(b"\xff\xd8\xff") or head.startswith(b"\x89PNG") or head[:4] == b"GIF8"
+            or (head[:4] == b"RIFF" and head[8:12] == b"WEBP") or head[4:12] in (b"ftypheic", b"ftypheix", b"ftypmif1"))
+
+
 def run_video(job, work):
     if job.get("file"):
         job["video"] = True
-        job["context"] = "\n\n".join(video_parts(job, work, None, 0, local=job["file"]))
+        if is_image(job["file"]):
+            # صورة من الجوال (لقطة شاشة، بيان، جدول…): موديل الصور ينسخ اللي فيها
+            with open(job["file"], "rb") as f:
+                img = base64.b64encode(f.read()).decode()
+            job["context"] = "\n\n".join(photo_parts(job, [], images=[img]))
+        else:
+            job["context"] = "\n\n".join(video_parts(job, work, None, 0, local=job["file"]))
         return
     url = job["url"]
     host = (urllib.parse.urlsplit(url).hostname or "").lower()
@@ -2879,16 +2892,16 @@ def run_video(job, work):
     job["context"] = "\n\n".join(parts)
 
 
-def photo_parts(job, photos):
-    """ينزّل صور التغريدة وموديل يقرأ الصور يوصفها وينقل الكتابة اللي فيها."""
+def photo_parts(job, photos, images=None):
+    """ينزّل صور التغريدة (أو صور جات من الجوال) وموديل يقرأ الصور يوصفها وينسخ الكتابة اللي فيها."""
     vision = vision_model()
     if not vision:
         if job.get("duration"):
             return ["(التغريدة فيها %d صورة، بس ما عندي موديل يقرأ الصور)" % len(photos)]
         raise VideoError("أحتاج موديل يقرأ الصور على الماك: ollama pull gemma3:12b")
     job["status"] = "looking"
-    job["photos"] = len(photos)
-    images = []
+    images = list(images or [])
+    job["photos"] = len(photos) + len(images)
     for link in photos:
         try:
             req = urllib.request.Request(link, headers={"User-Agent": "Mozilla/5.0 Mosaadi"})
@@ -2900,14 +2913,15 @@ def photo_parts(job, photos):
             sys.stderr.write("photo failed: %r\n" % e)
     if not images:
         raise VideoError("ما قدرت أنزّل صور التغريدة.")
-    prompt = ("هذي %s من تغريدة. لكل صورة:\n"
+    count = "صورة واحدة" if len(images) == 1 else "%d صور بالترتيب" % len(images)
+    prompt = ("هذي " + count + (" من تغريدة" if photos else "") + ". لكل صورة:\n"
               "١) سطر واحد يوصف وش هي.\n"
               "٢) لو فيها كتابة (بيان، خبر، لقطة شاشة، جدول، إعلان): انسخ النص كامل حرف بحرف بلغته، "
               "من أوله لآخره، بدون تلخيص ولا اختصار ولا تعليق، وانتبه للأرقام والتواريخ والأسماء.\n"
-              "لو ما فيها كتابة، اكتفِ بالوصف."
-              % ("صورة واحدة" if len(images) == 1 else "%d صور بالترتيب" % len(images)))
+              "لو ما فيها كتابة، اكتفِ بالوصف.")
     desc = ollama_once(vision, prompt, images, timeout=900, predict=6000)
-    return ["الصور في التغريدة (%d):\n%s" % (len(images), desc.strip())] if desc.strip() else []
+    where = "في التغريدة" if photos else "اللي أرسلها المستخدم"
+    return ["الصور %s (%d):\n%s" % (where, len(images), desc.strip())] if desc.strip() else []
 
 
 def video_parts(job, work, src, duration, local=None):
