@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.18.0"
+VERSION = "1.22.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -317,6 +317,10 @@ class Gateway(BaseHTTPRequestHandler):
             return True
         if path in ("/gateway/update", "/gateway/settings", "/gateway/claude", "/gateway/me/claude") and write:
             return True
+        # أوامر تغيّر في سيرفراتك، وإضافة سيرفرات: من البيت أو Tailscale بس (القراءة تشتغل من أي مكان)
+        if path == "/gateway/servers/confirm" or (path.startswith("/gateway/servers") and write
+                                                  and path not in ("/gateway/servers/ask",) and not path.endswith("/test")):
+            return True
         if any(path.startswith("/ollama" + p) for p in
                ("/api/pull", "/api/delete", "/api/create", "/api/copy", "/api/push", "/api/blobs")):
             return True
@@ -376,6 +380,10 @@ class Gateway(BaseHTTPRequestHandler):
                 return self.projects_api(u, method, path)
             if path.startswith("/gateway/tasks"):
                 return self.tasks_api(u, method, path)
+            if path.startswith("/gateway/servers"):
+                return self.servers_api(u, method, path)
+            if path == "/gateway/calendar/parse" and method == "POST":
+                return self.calendar_parse(u)
             if path == "/gateway/me/archive" and method == "DELETE":
                 conv = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("conversation", [""])[0]
                 if conv:
@@ -719,6 +727,98 @@ class Gateway(BaseHTTPRequestHandler):
         if parts[1:] == ["run"] and method == "POST":
             threading.Thread(target=_run_task_safe, args=(u["id"], dict(task)), daemon=True).start()
             return self.reply(200, {"started": True})
+        return self.error(404, "مو موجود.")
+
+    # ── «حط موعد مع سالم الأحد ٨ المسا»: يفهم الموعد، والجوال يضيفه لتقويمه بعد ما تأكد ──
+    def calendar_parse(self, u):
+        if not has(u, "chat"):
+            return self.error(403, "ما عندك صلاحية.")
+        req = json.loads(self.body() or b"{}")
+        text = str(req.get("text", "")).strip()[:600]
+        model = pick_local_model(str(req.get("model") or u.get("last_model", "")))
+        if not text or not model:
+            return self.error(400, "يحتاج موديل محلي.")
+        now_dt = datetime.datetime.now()
+        prompt = (CAL_PARSE_PROMPT.replace("{today}", now_dt.date().isoformat())
+                  .replace("{weekday}", DAYS_AR[(now_dt.weekday() + 1) % 7]).replace("{now}", now_dt.strftime("%H:%M"))
+                  .replace("{text}", text))
+        try:
+            out = ask_json(model, prompt, timeout=120)
+        except Exception as e:
+            return self.error(502, "ما قدرت أفهم الموعد: %s" % e)
+        title = _norm(out.get("title", ""))[:120]
+        try:
+            start = datetime.datetime.strptime(str(out.get("start", ""))[:16], "%Y-%m-%dT%H:%M")
+        except ValueError:
+            return self.error(422, "ما فهمت متى الموعد.")
+        try:
+            end = datetime.datetime.strptime(str(out.get("end", ""))[:16], "%Y-%m-%dT%H:%M")
+        except ValueError:
+            end = None
+        all_day = bool(out.get("all_day"))
+        if not end or end <= start:
+            end = start + (datetime.timedelta(days=1) if all_day else datetime.timedelta(hours=1))
+        return self.reply(200, {"title": title or "موعد", "start": start.strftime("%Y-%m-%dT%H:%M"),
+                                "end": end.strftime("%Y-%m-%dT%H:%M"), "all_day": all_day,
+                                "location": _norm(out.get("location", ""))[:120],
+                                "notes": _norm(out.get("notes", ""))[:300]})
+
+    # ── أدوات السيرفرات: المساعد يشغّل أوامر قراءة على سيرفراتك (SSH)، وأي تغيير يحتاج تأكيد ──
+    def servers_api(self, u, method, path):
+        if u["role"] != "owner":
+            return self.error(403, "للمالك بس.")
+        parts = [p for p in path.split("/")[3:] if p]
+        cfg = load(CONFIG, {})
+        servers = cfg.get("servers", [])
+        if not parts and method == "GET":
+            return self.reply(200, {"servers": servers, "pubkey": ssh_pubkey()})
+        if not parts and method == "POST":
+            req = json.loads(self.body() or b"{}")
+            sv = clean_server(req)
+            if not sv:
+                return self.error(400, "الاسم والعنوان مطلوبة.")
+            with LOCK:
+                cfg = load(CONFIG, {})
+                lst = [x for x in cfg.get("servers", []) if x["id"] != sv["id"]]
+                if len(lst) >= 20:
+                    return self.error(400, "وصلت الحد (20 سيرفر).")
+                lst.append(sv)
+                cfg["servers"] = lst
+                save(CONFIG, cfg)
+            return self.reply(200, {"servers": lst, "pubkey": ssh_pubkey()})
+        if parts == ["ask"] and method == "POST":
+            req = json.loads(self.body() or b"{}")
+            q = str(req.get("question", "")).strip()[:1500]
+            model = pick_local_model(str(req.get("model") or u.get("last_model", "")))
+            if not q or not model:
+                return self.error(400, "يحتاج سؤال وموديل محلي.")
+            if not servers:
+                return self.error(400, "ما فيه سيرفرات. أضفها من الإعدادات ← السيرفرات.")
+            return self.reply(200, servers_ask(u["id"], q, model, servers))
+        if parts == ["confirm"] and method == "POST":
+            req = json.loads(self.body() or b"{}")
+            pend = SERVER_PENDING.pop(str(req.get("id", "")), None)
+            if not pend or pend["uid"] != u["id"] or time.time() - pend["at"] > 900:
+                return self.error(410, "انتهى وقت التأكيد. اطلبها مرة ثانية.")
+            if req.get("cancel"):
+                return self.reply(200, {"cancelled": True})
+            sv = next((x for x in servers if x["id"] == pend["server"]), None)
+            if not sv:
+                return self.error(404, "السيرفر مو موجود.")
+            out = ssh_run(sv, pend["command"], timeout=300)
+            return self.reply(200, {"ran": [dict(out, server=sv["name"], command=pend["command"], write=True)]})
+        sid = re.sub(r"[^0-9a-f]", "", parts[0]) if parts else ""
+        sv = next((x for x in servers if x["id"] == sid), None)
+        if not sv:
+            return self.error(404, "السيرفر مو موجود.")
+        if len(parts) == 1 and method == "DELETE":
+            with LOCK:
+                cfg = load(CONFIG, {})
+                cfg["servers"] = [x for x in cfg.get("servers", []) if x["id"] != sid]
+                save(CONFIG, cfg)
+            return self.reply(200, {"servers": cfg["servers"], "pubkey": ssh_pubkey()})
+        if parts[1:] == ["test"] and method == "POST":
+            return self.reply(200, ssh_run(sv, "uptime", timeout=20))
         return self.error(404, "مو موجود.")
 
     # ── سماع الفيديو: ينزّل فيديو التغريدة ويسمعه (Whisper) ويشوف لقطات منه ──
@@ -1082,6 +1182,13 @@ class Gateway(BaseHTTPRequestHandler):
                             shared[k] = v
                         else:
                             shared.pop(k, None)
+                if "aeroapi_key" in req:
+                    # مفتاح FlightAware لمتابعة الرحلات: يتخزّن على الماك وما يرجع لأي جهاز
+                    v = re.sub(r"[^A-Za-z0-9]", "", str(req["aeroapi_key"] or ""))[:80]
+                    if v:
+                        cfg["aeroapi_key"] = v
+                    else:
+                        cfg.pop("aeroapi_key", None)
                 save(CONFIG, cfg)
         return self.reply(200, shared_settings(u))
 
@@ -2435,8 +2542,11 @@ def build_context(u, q, conv=""):
             recall.append({"conv": e["conv"], "title": e["title"], "at": e["at"],
                            "q": e["q"][:500], "a": e["a"][:900], "score": round(s, 3)})
     proj = project_for(u, conv)
+    pctx = project_context(u, proj, q, qv) if proj else None
+    if not pctx and EMAIL_CUES.search(q):
+        pctx = email_context(u)   # «اكتب رد لإيميل أحمد»: آخر ملخص إيميل ومحتواه
     return {"memory": [i["text"] for i in chosen], "items": public_items(chosen), "recall": recall,
-            "project": project_context(u, proj, q, qv) if proj else None,
+            "project": pctx,
             "embeddings": not EMBED_STATE["missing"]}
 
 
@@ -2623,6 +2733,8 @@ TASK_PARSE_PROMPT = """حوّل طلب المستخدم لمهمة مجدولة.
 
 - reminder: تذكير بس (نرسل له النص وقت الموعد)، مثل «ذكرني الخميس أجدد الاشتراك»
 - ai: المساعد يسوي شي وقت الموعد ويرسل النتيجة، مثل «كل يوم الصبح لخص لي أخبار Apple»
+- email: ملخص إيميلاتك (من تطبيق Mail على الماك): وش يحتاج رد، ووش مهم، مثل «كل يوم الساعة ٨ الصبح لخص لي إيميلاتي». repeat غالباً daily
+- flight: متابعة حالة رحلة طيران، مثل «تابع رحلة SV1020 يوم الخميس». حط flight = رقم الرحلة بالإنجليزي بدون مسافات (SV1020)، وdate = تاريخ الرحلة، وrepeat = once
 - search: true لو المهمة تحتاج معلومات جديدة من النت (أخبار، أسعار، طقس)
 - repeat: once (مرة وحدة) أو daily أو weekly
 - days (لـ weekly): أرقام الأيام، 0 = الأحد … 6 = السبت
@@ -2635,12 +2747,27 @@ TASK_PARSE_PROMPT = """حوّل طلب المستخدم لمهمة مجدولة.
 {text}
 
 رد بـ JSON بس:
-{"kind": "ai", "title": "...", "prompt": "...", "search": false, "repeat": "daily", "time": "07:00", "days": [], "date": "", "reply": "جملة قصيرة بالعامية السعودية تأكد وش جدولت ومتى"}"""
+{"kind": "ai", "title": "...", "prompt": "...", "search": false, "repeat": "daily", "time": "07:00", "days": [], "date": "", "flight": "", "reply": "جملة قصيرة بالعامية السعودية تأكد وش جدولت ومتى"}"""
+
+
+CAL_PARSE_PROMPT = """حوّل طلب المستخدم لموعد في التقويم. اليوم {today} ({weekday})، والساعة الحين {now}.
+- start وend: YYYY-MM-DDTHH:MM بالتوقيت المحلي. «بكرة» = اليوم + 1. «الأحد» = أقرب أحد جاي.
+- «الصبح» بدون وقت = 09:00، «الظهر» = 12:30، «العصر» = 15:30، «المغرب/المسا» = 18:30، «الليل» = 21:00. «٨ المسا» = 20:00
+- end: لو ما ذكر مدة، ساعة بعد start. all_day = true لو يوم كامل بدون وقت (مثل «إجازة الخميس»).
+- title: عنوان قصير وواضح (مثل «موعد مع سالم»). location لو ذكر مكان.
+
+طلب المستخدم:
+{text}
+
+رد بـ JSON بس:
+{"title": "...", "start": "2026-12-07T20:00", "end": "2026-12-07T21:00", "all_day": false, "location": "", "notes": ""}"""
 
 
 def task_next_run(t, after=None):
     """الموعد الجاي للمهمة (توقيت الماك المحلي)، أو 0 لو خلصت."""
     after = after or time.time()
+    if t.get("kind") == "flight":
+        return flight_next_check(t, after)
     try:
         hh, mm = [int(x) for x in str(t.get("time", "07:00")).split(":")[:2]]
     except ValueError:
@@ -2666,6 +2793,8 @@ def task_next_run(t, after=None):
 
 
 def describe_schedule(t):
+    if t.get("kind") == "flight":
+        return "رحلة %s · %s" % (t.get("flight", ""), t.get("date", ""))
     tm = t.get("time", "07:00")
     if t.get("repeat") == "daily":
         return "كل يوم · " + tm
@@ -2679,8 +2808,10 @@ def clean_task(raw, old=None):
     for k in ("title", "prompt"):
         if k in raw:
             t[k] = _norm(raw[k])[:600 if k == "prompt" else 80]
-    if raw.get("kind") in ("ai", "reminder"):
+    if raw.get("kind") in ("ai", "reminder", "flight", "email"):
         t["kind"] = raw["kind"]
+    if raw.get("flight"):
+        t["flight"] = re.sub(r"[^A-Z0-9]", "", str(raw["flight"]).upper())[:8]
     if raw.get("repeat") in ("once", "daily", "weekly"):
         t["repeat"] = raw["repeat"]
     if re.match(r"^\d{1,2}:\d{2}$", str(raw.get("time", ""))):
@@ -2706,7 +2837,18 @@ def clean_task(raw, old=None):
         t["days"] = [(datetime.datetime.now().weekday() + 1) % 7]
     if t["repeat"] == "once" and not t.get("date"):
         t["date"] = datetime.date.today().isoformat()
+    if t["kind"] == "email":
+        t["search"] = False
+        if not t.get("title"):
+            t["title"] = "ملخص الإيميل"
+    if t["kind"] == "flight":
+        t["repeat"] = "once"
+        t["search"] = False
+        if not t.get("title"):
+            t["title"] = "رحلة " + t.get("flight", "")
     t["next_run"] = int(task_next_run(t)) if t["enabled"] else 0
+    if t["kind"] == "flight" and t["enabled"] and not t.get("last_run"):
+        t["next_run"] = int(time.time())   # أول فحص على طول
     t["schedule"] = describe_schedule(t)
     return t
 
@@ -3135,6 +3277,10 @@ def run_task(uid, t):
     if not u:
         return None
     text, sources = "", []
+    if t.get("kind") == "flight":
+        return run_flight(uid, t)
+    if t.get("kind") == "email":
+        return run_email(uid, t)
     if t.get("kind") == "reminder":
         text = t.get("prompt") or t.get("title", "")
     else:
@@ -3202,9 +3348,528 @@ def task_worker():
                             if task["id"] == tid:
                                 task["running_since"] = int(time.time())
                                 # الموعد الجاي على طول (عشان ما تنعاد لو تأخر التنفيذ)
-                                task["next_run"] = int(task_next_run(task, after=time.time() + 60)) if task.get("repeat") != "once" else 0
+                                task["next_run"] = (int(task_next_run(task, after=time.time() + 60))
+                                                    if task.get("repeat") != "once" or task.get("kind") == "flight" else 0)
                     update_user(u["id"], mark)
                     threading.Thread(target=_run_task_safe, args=(u["id"], dict(t)), daemon=True).start()
+
+
+# ── متابعة الرحلات (FlightAware AeroAPI) ──
+FLIGHT_FIELDS = ("status", "cancelled", "diverted", "sched_out", "est_out", "act_out", "sched_in", "est_in", "act_in",
+                 "gate_out", "term_out", "gate_in", "term_in", "baggage", "origin", "dest", "airline", "progress")
+
+
+def flight_dep_ts(t):
+    st = t.get("flight_state") or {}
+    for k in ("act_out", "est_out", "sched_out"):
+        if st.get(k):
+            return iso_ts(st[k])
+    try:  # ما نعرف الوقت للحين: نص يوم الرحلة
+        return datetime.datetime.strptime(t.get("date", ""), "%Y-%m-%d").replace(hour=12).timestamp()
+    except ValueError:
+        return 0
+
+
+def flight_arr_ts(t):
+    st = t.get("flight_state") or {}
+    for k in ("act_in", "est_in", "sched_in"):
+        if st.get(k):
+            return iso_ts(st[k])
+    return flight_dep_ts(t) + 4 * 3600
+
+
+def flight_done(t):
+    st = t.get("flight_state") or {}
+    return bool(st.get("act_in") or st.get("cancelled") or "Arrived" in str(st.get("status", "")))
+
+
+def flight_next_check(t, after):
+    """الفحص الجاي: قبل الرحلة بأيام كل 6 ساعات، آخر 3 ساعات وهي طايرة كل 10 دقايق، ويوقف بعد الهبوط."""
+    if not t.get("flight") or flight_done(t):
+        return 0
+    dep, arr = flight_dep_ts(t), flight_arr_ts(t)
+    if not dep or after > arr + 12 * 3600:
+        return 0
+    if after < dep - 3 * 3600:
+        return min(after + 6 * 3600, dep - 3 * 3600)
+    if after < arr + 3600:
+        return after + 600
+    return after + 1800
+
+
+def iso_ts(v):
+    try:
+        return datetime.datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0
+
+
+def local_hm(v, tz):
+    """«14:30» بتوقيت المطار نفسه."""
+    if not v:
+        return ""
+    try:
+        import zoneinfo
+        d = datetime.datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        return d.astimezone(zoneinfo.ZoneInfo(tz)).strftime("%H:%M") if tz else d.strftime("%H:%M")
+    except Exception:
+        return ""
+
+
+class FlightError(Exception):
+    pass
+
+
+def aeroapi_flight(ident, date):
+    """رحلة واحدة (رقمها + تاريخ الإقلاع بتوقيت المطار) من AeroAPI، أو None لو ما انجدولت للحين."""
+    key = load(CONFIG, {}).get("aeroapi_key")
+    if not key:
+        raise FlightError("حط مفتاح FlightAware في الإعدادات ← البوابة.")
+    day = datetime.datetime.strptime(date, "%Y-%m-%d")
+    now = datetime.datetime.utcnow()
+    start = max(day - datetime.timedelta(days=1), now - datetime.timedelta(days=9))
+    end = min(day + datetime.timedelta(days=2), now + datetime.timedelta(days=2))
+    if end <= start:
+        return None
+    q = urllib.parse.urlencode({"start": start.strftime("%Y-%m-%dT%H:%M:%SZ"), "end": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                "ident_type": "designator"})
+    req = urllib.request.Request("https://aeroapi.flightaware.com/aeroapi/flights/%s?%s" % (urllib.parse.quote(ident), q),
+                                 headers={"x-apikey": key, "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            flights = json.loads(r.read()).get("flights") or []
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise FlightError("مفتاح FlightAware غلط أو منتهي.")
+        if e.code == 404:
+            return None
+        raise FlightError("FlightAware رد بخطأ %d." % e.code)
+    for f in flights:
+        tz = (f.get("origin") or {}).get("timezone")
+        when = f.get("scheduled_out") or f.get("scheduled_off")
+        if not when:
+            continue
+        try:
+            import zoneinfo
+            d = datetime.datetime.fromisoformat(when.replace("Z", "+00:00"))
+            local = d.astimezone(zoneinfo.ZoneInfo(tz)) if tz else d
+        except Exception:
+            local = datetime.datetime.fromisoformat(when.replace("Z", "+00:00"))
+        if local.date().isoformat() == date:
+            return f
+    return None
+
+
+def flight_state(f):
+    o, d = f.get("origin") or {}, f.get("destination") or {}
+    place = lambda a: {"code": a.get("code_iata") or a.get("code") or "", "city": a.get("city") or a.get("name") or "",
+                       "tz": a.get("timezone") or ""}
+    return {
+        "status": f.get("status") or "", "cancelled": bool(f.get("cancelled")), "diverted": bool(f.get("diverted")),
+        "sched_out": f.get("scheduled_out") or f.get("scheduled_off"), "est_out": f.get("estimated_out") or f.get("estimated_off"),
+        "act_out": f.get("actual_out") or f.get("actual_off"),
+        "sched_in": f.get("scheduled_in") or f.get("scheduled_on"), "est_in": f.get("estimated_in") or f.get("estimated_on"),
+        "act_in": f.get("actual_in") or f.get("actual_on"),
+        "gate_out": f.get("gate_origin") or "", "term_out": f.get("terminal_origin") or "",
+        "gate_in": f.get("gate_destination") or "", "term_in": f.get("terminal_destination") or "",
+        "baggage": f.get("baggage_claim") or "", "origin": place(o), "dest": place(d),
+        "airline": f.get("operator_iata") or f.get("operator") or "", "progress": f.get("progress_percent") or 0,
+        "delay": int((f.get("departure_delay") or 0) // 60),
+    }
+
+
+def flight_changes(old, new):
+    """التغييرات اللي تستاهل إشعار (بالعربي)."""
+    o_tz = new["origin"].get("tz")
+    d_tz = new["dest"].get("tz")
+    msgs = []
+    if new["cancelled"] and not old.get("cancelled"):
+        return ["انلغت الرحلة ❌"]
+    if new["diverted"] and not old.get("diverted"):
+        msgs.append("الرحلة تحوّلت لمطار ثاني ⚠️")
+    if new.get("act_in") and not old.get("act_in"):
+        msgs.append("وصلت %s الساعة %s%s" % (new["dest"]["city"] or new["dest"]["code"], local_hm(new["act_in"], d_tz),
+                                            (" · السير %s" % new["baggage"]) if new.get("baggage") else ""))
+        return msgs
+    if new.get("act_out") and not old.get("act_out"):
+        msgs.append("أقلعت الساعة %s · الوصول المتوقع %s" % (local_hm(new["act_out"], o_tz),
+                                                           local_hm(new.get("est_in") or new.get("sched_in"), d_tz)))
+    elif new.get("est_out") and old.get("est_out") != new["est_out"]:
+        before = iso_ts(old.get("est_out") or old.get("sched_out") or new.get("sched_out"))
+        after = iso_ts(new["est_out"])
+        if before and abs(after - before) >= 10 * 60:
+            late = int((after - iso_ts(new.get("sched_out"))) // 60) if new.get("sched_out") else 0
+            msgs.append("الإقلاع صار %s بدل %s%s" % (local_hm(new["est_out"], o_tz), local_hm(new.get("sched_out"), o_tz),
+                                                     (" (تأخير %d د)" % late) if late >= 5 else (" (تقدّم)" if late < 0 else "")))
+    if new.get("gate_out") and old.get("gate_out") != new["gate_out"]:
+        msgs.append(("البوابة تغيّرت من %s إلى %s" % (old["gate_out"], new["gate_out"])) if old.get("gate_out")
+                    else "البوابة %s%s" % (new["gate_out"], (" · الصالة %s" % new["term_out"]) if new.get("term_out") else ""))
+    return msgs
+
+
+def run_flight(uid, t):
+    ident, date = t.get("flight", ""), t.get("date", "")
+    old = t.get("flight_state") or {}
+    try:
+        f = aeroapi_flight(ident, date)
+        err = None
+    except FlightError as e:
+        f, err = None, str(e)
+    except Exception as e:
+        f, err = None, "ما قدرت أوصل FlightAware: %s" % e
+    msgs, state = [], old
+    first = not t.get("last_run")
+    if f:
+        state = flight_state(f)
+        msgs = flight_changes(old, state) if old else []
+        if first:
+            o_tz = state["origin"]["tz"]
+            msgs = ["بدأت أتابع %s %s ← %s · الإقلاع %s%s" % (
+                ident, state["origin"]["code"], state["dest"]["code"],
+                local_hm(state.get("est_out") or state.get("sched_out"), o_tz),
+                (" (متأخرة %d د)" % state["delay"]) if state.get("delay", 0) >= 10 else " · في موعدها")
+                + ((" · البوابة %s" % state["gate_out"]) if state.get("gate_out") else "")]
+    elif first:
+        msgs = [err or "الرحلة %s ما انجدولت في النظام للحين، بشيّك عليها لما يقرب موعدها." % ident]
+
+    path = _mem_file(uid, "task-" + re.sub(r"[^0-9a-f]", "", t["id"]))
+    runs = load(path, [])
+    text = "\n".join(msgs)
+    if text:
+        runs.insert(0, {"at": int(time.time()), "text": text, "sources": []})
+        save(path, runs[:60])
+
+    def done(x):
+        for task in x.get("tasks", []):
+            if task["id"] == t["id"]:
+                task["last_run"] = int(time.time())
+                task["flight_state"] = state
+                if err:
+                    task["flight_error"] = err
+                else:
+                    task.pop("flight_error", None)
+                if text:
+                    task["last_text"] = text[:300]
+                if flight_done(task):
+                    task["enabled"] = False
+                task["next_run"] = int(task_next_run(task)) if task.get("enabled") else 0
+                task.pop("running_since", None)
+    update_user(uid, done)
+    if text and not (first and not f and not err):
+        send_push(uid, "%s · %s" % (ident, state.get("dest", {}).get("city") or "رحلتك") if state else ident,
+                  text[:180], {"open": "task", "task": t["id"]})
+    return {"text": text}
+
+
+# ── ملخص الإيميل (تطبيق Mail على الماك: Gmail وOutlook وiCloud وYahoo… بصلاحية قراءة بس) ──
+MAIL_SCRIPT = r"""
+on run argv
+    set d to (current date) - ((item 1 of argv) as integer)
+    set maxN to (item 2 of argv) as integer
+    set out to ""
+    set n to 0
+    tell application "Mail"
+        set msgs to (every message of inbox whose date received > d)
+        repeat with m in msgs
+            if n ≥ maxN then exit repeat
+            set n to n + 1
+            set acc to ""
+            try
+                set acc to name of account of mailbox of m
+            end try
+            set c to ""
+            try
+                set c to content of m
+            end try
+            if length of c > 2500 then set c to text 1 thru 2500 of c
+            set out to out & "@@MSG@@" & (message id of m) & "@@F@@" & (sender of m) & "@@F@@" & (subject of m) & "@@F@@" & ((date received of m) as «class isot» as string) & "@@F@@" & acc & "@@F@@" & (read status of m as string) & "@@F@@" & c
+        end repeat
+    end tell
+    return out
+end run
+"""
+EMAIL_CUES = re.compile(r"(إيميل|ايميل|الإيميل|الايميل|بريد|email|e-mail|mail|ردّ على|رد على|ارد على)", re.I)
+EMAIL_MAX = 150
+
+EMAIL_PROMPT = """صنّف إيميلات المستخدم الجديدة. اليوم {today}.
+- reply: يحتاج رد أو تصرّف من المستخدم نفسه (شخص يسأله أو يطلب منه شي، موعد يحتاج تأكيد، طلب اعتماد). مو الإعلانات ولا الإشعارات الآلية.
+- info: مهم يعرفه بس ما يحتاج رد (فواتير، مواعيد، شحنات، تنبيهات أمان، تحويلات، رحلات).
+- ignore: إعلانات، نشرات، عروض، إشعارات تواصل اجتماعي، رسائل آلية ما تهم.
+لكل إيميل في reply وinfo اكتب note: جملة قصيرة بالعامية السعودية وش المطلوب أو وش المهم (مع الأرقام والمواعيد لو فيه).
+
+الإيميلات:
+{emails}
+
+رد بـ JSON بس:
+{"reply": [{"i": 1, "note": "..."}], "info": [{"i": 2, "note": "..."}], "ignore": [3, 4]}"""
+
+
+class MailError(Exception):
+    pass
+
+
+def mail_fetch(since_sec):
+    """الإيميلات الجديدة من صندوق الوارد الموحّد في تطبيق Mail (قراءة بس)."""
+    try:
+        r = subprocess.run(["osascript", "-e", MAIL_SCRIPT, str(int(since_sec)), str(EMAIL_MAX)],
+                           capture_output=True, text=True, timeout=300)
+    except FileNotFoundError:
+        raise MailError("قراءة الإيميل تشتغل على الماك بس.")
+    except subprocess.TimeoutExpired:
+        raise MailError("تطبيق Mail طوّل مرة. تأكد إنه شغّال ومحدّث.")
+    if r.returncode != 0:
+        err = (r.stderr or "").strip()
+        if "-1743" in err or "Not authorized" in err:
+            raise MailError("البوابة تحتاج إذن تتحكم في Mail: على الماك ميني افتح إعدادات النظام ← الخصوصية والأمان ← "
+                            "الأتمتة (Automation)، وفعّل Mail تحت python3.")
+        if "-600" in err or "isn’t running" in err or "not running" in err:
+            raise MailError("تطبيق Mail مو شغّال على الماك ميني.")
+        raise MailError("ما قدرت أقرأ من Mail: %s" % err[:160])
+    out = []
+    for block in r.stdout.split("@@MSG@@")[1:]:
+        f = block.split("@@F@@")
+        if len(f) < 7:
+            continue
+        sender = f[1].strip()
+        out.append({"id": f[0].strip()[:200], "from": sender, "name": re.sub(r"\s*<.*?>\s*", "", sender).strip('" ') or sender,
+                    "subject": f[2].strip()[:200], "at": f[3].strip(), "account": f[4].strip(), "read": f[5].strip() == "true",
+                    "body": re.sub(r"\n{3,}", "\n\n", "@@F@@".join(f[6:])).strip()[:2500]})
+    out.sort(key=lambda e: e["at"], reverse=True)
+    return out
+
+
+def account_label(acc):
+    a = (acc or "").lower()
+    for k, v in (("gmail", "Gmail"), ("google", "Gmail"), ("icloud", "iCloud"), ("outlook", "Outlook"), ("live", "Outlook"),
+                 ("hotmail", "Outlook"), ("exchange", "Outlook"), ("yahoo", "Yahoo")):
+        if k in a:
+            return v
+    return acc or ""
+
+
+def run_email(uid, t):
+    u = find_user_by_id(uid)
+    if not u:
+        return None
+    since = time.time() - (t.get("last_run") or (time.time() - 24 * 3600))
+    since = min(max(since, 3600), 7 * 24 * 3600)
+    try:
+        emails = mail_fetch(since + 300)
+        err = None
+    except MailError as e:
+        emails, err = [], str(e)
+    reply, info, ignored = [], [], 0
+    if emails:
+        model = pick_local_model(t.get("model") or u.get("last_model", ""))
+        listing = "\n\n".join("%d. من: %s\nالعنوان: %s\n%s" % (i + 1, e["from"], e["subject"], e["body"][:500])
+                              for i, e in enumerate(emails))
+        try:
+            out = ask_json(model, EMAIL_PROMPT.replace("{today}", datetime.date.today().isoformat())
+                           .replace("{emails}", listing[:24000]), timeout=900)
+        except Exception as e:
+            out, err = {}, "ما قدرت أصنّف الإيميلات: %s" % e
+        seen = set()
+        for key, bucket in (("reply", reply), ("info", info)):
+            for x in out.get(key) or []:
+                try:
+                    i = int(x.get("i")) - 1
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= i < len(emails) and i not in seen:
+                    seen.add(i)
+                    bucket.append(dict(emails[i], note=_norm(x.get("note", ""))[:200]))
+        ignored = len(emails) - len(seen)
+
+    lines = []
+    if err:
+        lines.append("⚠️ " + err)
+    elif not emails:
+        lines.append("ما وصلك إيميل جديد.")
+    else:
+        lines.append("**%d إيميل جديد**" % len(emails))
+        if reply:
+            lines.append("\n**يحتاج رد منك (%d)**" % len(reply))
+            lines += ["- **%s**: %s · _%s_" % (e["name"], e["note"] or e["subject"], account_label(e["account"])) for e in reply]
+        if info:
+            lines.append("\n**مهم للعلم (%d)**" % len(info))
+            lines += ["- %s: %s" % (e["name"], e["note"] or e["subject"]) for e in info]
+        lines.append("\nتجاهلت %d (إعلانات ونشرات)." % ignored)
+        if reply:
+            lines.append("\nتقدر تقول في المحادثة: «اكتب رد لإيميل %s»." % reply[0]["name"])
+    text = "\n".join(lines)
+    run = {"at": int(time.time()), "text": text, "sources": []}
+    path = _mem_file(uid, "task-" + re.sub(r"[^0-9a-f]", "", t["id"]))
+    runs = load(path, [])
+    runs.insert(0, run)
+    save(path, runs[:30])
+    if reply or info:
+        # آخر الإيميلات المهمة (عشان «اكتب رد…» في المحادثة)
+        save(_mem_file(uid, "email-last"), {"at": run["at"], "reply": reply, "info": info})
+
+    def done(x):
+        for task in x.get("tasks", []):
+            if task["id"] == t["id"]:
+                task["last_run"] = run["at"]
+                task["last_text"] = re.sub(r"[*_]", "", text)[:300]
+                if task.get("repeat") == "once":
+                    task["enabled"] = False
+                task["next_run"] = int(task_next_run(task)) if task.get("enabled") else 0
+                task.pop("running_since", None)
+    update_user(uid, done)
+    if err:
+        body = err
+    elif reply:
+        body = "يحتاج رد (%d): %s" % (len(reply), "، ".join(e["name"] for e in reply[:3]))
+        if info:
+            body += " · مهم: %d" % len(info)
+    elif info:
+        body = "ما فيه شي يحتاج رد · مهم للعلم: %d" % len(info)
+    else:
+        body = "ما فيه شي مهم (%d إيميل جديد)." % len(emails) if emails else "ما وصلك إيميل جديد."
+    send_push(uid, t.get("title") or "ملخص الإيميل", body[:180], {"open": "task", "task": t["id"]})
+    return run
+
+
+def email_context(u):
+    """آخر الإيميلات المهمة (من آخر ملخص) للمحادثة: عشان يكتب رد أو يشرح إيميل."""
+    last = load(_mem_file(u["id"], "email-last"), {})
+    if not last or time.time() - last.get("at", 0) > 7 * 24 * 3600:
+        return None
+    chunks = [{"file": "%s — %s" % (e["from"], e["subject"]),
+               "text": "التصنيف: %s · %s\n%s" % ("يحتاج رد" if e in last.get("reply", []) else "للعلم", e.get("note", ""), e["body"][:1800])}
+              for e in (last.get("reply", []) + last.get("info", []))[:10]]
+    return {"id": "", "name": "إيميلاتك",
+            "instructions": ("هذي آخر إيميلات المستخدم المهمة من ملخص الإيميل. لو طلب رد، اكتب مسودة جاهزة بنفس لغة الإيميل "
+                             "(وبأسلوبه)، وقل له إنه ينسخها ويرسلها بنفسه. أنت ما تقدر ترسل إيميلات."),
+            "chunks": chunks}
+
+
+# ── أدوات السيرفرات (SSH بمفتاح خاص للبوابة) ──
+SSH_DIR = os.path.join(HOME, "ssh")
+SSH_KEY = os.path.join(SSH_DIR, "id_ed25519")
+SERVER_PENDING = {}     # أوامر تنتظر تأكيدك (تنتهي بعد ربع ساعة)
+SHELL_META = re.compile(r"[;&|`$<>\n\\]")
+READ_CMDS = re.compile(
+    r"^(df|free|uptime|uname|hostname|whoami|date|lsblk|nproc|sensors|ps|top -bn1|"
+    r"ip (a|addr|r|route|link)|ss|netstat|ls|du|cat /etc/os-release|cat /proc/(loadavg|meminfo|cpuinfo|mdstat)|"
+    r"docker (ps|images|stats --no-stream|system df|logs|inspect|compose ls|compose ps|volume ls|network ls|version|info)|"
+    r"systemctl (status|is-active|is-enabled|list-units|list-timers|--failed)|journalctl|"
+    r"apt list --upgradable|pihole (status|version|-c -e)|tail|head|wc|stat|find|"
+    r"tailscale (status|ip|version)|wg show|ufw status|fail2ban-client status|smartctl -[aH]|zpool (status|list)|"
+    r"vnstat|last|w|who|dmesg|lscpu|cat)(\s|$)")
+
+
+def ssh_pubkey():
+    if not os.path.exists(SSH_KEY):
+        os.makedirs(SSH_DIR, exist_ok=True)
+        try:
+            subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-C", "mosaadi-gateway", "-f", SSH_KEY],
+                           capture_output=True, timeout=30)
+        except Exception:
+            return ""
+    try:
+        with open(SSH_KEY + ".pub") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def clean_server(req):
+    name = _norm(req.get("name", ""))[:40]
+    host = re.sub(r"[^A-Za-z0-9.\-:\[\]]", "", str(req.get("host", "")))[:120]
+    if not name or not host:
+        return None
+    user = re.sub(r"[^A-Za-z0-9._-]", "", str(req.get("user") or "mosaadi"))[:32] or "mosaadi"
+    try:
+        port = min(max(int(req.get("port") or 22), 1), 65535)
+    except (TypeError, ValueError):
+        port = 22
+    sid = re.sub(r"[^0-9a-f]", "", str(req.get("id") or "")) or secrets.token_hex(4)
+    return {"id": sid, "name": name, "host": host, "user": user, "port": port,
+            "about": _norm(req.get("about", ""))[:200]}
+
+
+def is_read_command(cmd):
+    c = cmd.strip()
+    if not c or SHELL_META.search(c) or c.startswith("sudo") or len(c) > 300:
+        return False
+    if re.search(r"(^|\s)(-f|--follow|-F)(\s|$)", c) and re.match(r"^(docker logs|journalctl|tail)", c):
+        return False   # ما يخلص
+    if re.match(r"^find\b", c) and re.search(r"-(delete|exec|ok)", c):
+        return False
+    return bool(READ_CMDS.match(c))
+
+
+def ssh_run(sv, cmd, timeout=60):
+    ssh_pubkey()
+    try:
+        r = subprocess.run(["ssh", "-i", SSH_KEY, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+                            "-o", "UserKnownHostsFile=" + os.path.join(SSH_DIR, "known_hosts"),
+                            "-o", "ConnectTimeout=8", "-p", str(sv.get("port", 22)),
+                            "%s@%s" % (sv.get("user", "mosaadi"), sv["host"]), cmd],
+                           capture_output=True, text=True, timeout=timeout)
+        out = (r.stdout + (("\n" + r.stderr) if r.stderr.strip() else "")).strip()
+        if r.returncode == 255 and ("Permission denied" in r.stderr or "publickey" in r.stderr):
+            return {"ok": False, "output": "السيرفر رفض المفتاح: أضف مفتاح البوابة لـ authorized_keys عند المستخدم %s." % sv.get("user")}
+        if r.returncode == 255:
+            return {"ok": False, "output": "ما قدرت أوصل للسيرفر: %s" % r.stderr.strip()[:200]}
+        return {"ok": r.returncode == 0, "output": out[-4000:] or "(بدون مخرجات)"}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "output": "الأمر طوّل أكثر من %d ثانية وقفته." % timeout}
+    except Exception as e:
+        return {"ok": False, "output": "خطأ: %s" % e}
+
+
+SERVERS_PROMPT = """أنت مساعد يدير سيرفرات Linux للمستخدم عن طريق أوامر shell. السيرفرات:
+{servers}
+
+سؤال المستخدم: {question}
+{previous}
+اختر الأوامر اللي تجاوب سؤاله (أوامر قراءة زي df -h وfree -h وdocker ps وsystemctl status X وjournalctl -u X -n 50 --no-pager وdocker logs --tail 50 X).
+لو المستخدم طلب تغيير (إعادة تشغيل، تنظيف، تحديث، حذف): حط أمر واحد بس بـ write: true، والمستخدم يأكده قبل التنفيذ.
+أوامر بسيطة بدون | ولا ; ولا &&. لا تستخدم sudo إلا للتغيير. وإذا ما يحتاج أوامر (سؤال عام) رجّع steps فاضية.
+
+رد بـ JSON بس:
+{"steps": [{"server": "اسم السيرفر بالضبط", "command": "df -h", "write": false, "why": "جملة قصيرة ليش"}], "done": true}
+done = false لو تحتاج تشوف النتائج وتشغّل أوامر ثانية بعدها (حد أقصى جولتين)."""
+
+
+def servers_ask(uid, q, model, servers):
+    names = "\n".join("- %s (%s@%s)%s" % (x["name"], x["user"], x["host"], (": " + x["about"]) if x.get("about") else "")
+                      for x in servers)
+    ran, confirm, previous = [], None, ""
+    for _ in range(2):
+        try:
+            plan = ask_json(model, SERVERS_PROMPT.replace("{servers}", names).replace("{question}", q)
+                            .replace("{previous}", previous), timeout=180)
+        except Exception as e:
+            return {"ran": ran, "error": "ما قدرت أخطط الأوامر: %s" % e}
+        steps = [x for x in (plan.get("steps") or []) if isinstance(x, dict)][:4]
+        if not steps:
+            break
+        for st in steps:
+            sname = _norm(st.get("server", "")).lower()
+            sv = next((x for x in servers if x["name"].lower() == sname), None) or \
+                next((x for x in servers if sname and (sname in x["name"].lower() or x["name"].lower() in sname)), None) or \
+                (servers[0] if len(servers) == 1 else None)
+            cmd = str(st.get("command", "")).strip()[:300]
+            if not sv or not cmd:
+                continue
+            if st.get("write") or not is_read_command(cmd):
+                if not confirm and not re.search(r"\brm\s+-rf?\s+/(\s|$)|\bmkfs|\bdd\s+if=|:\(\)\s*\{", cmd):
+                    pid = secrets.token_hex(6)
+                    SERVER_PENDING[pid] = {"uid": uid, "server": sv["id"], "command": cmd, "at": time.time()}
+                    confirm = {"id": pid, "server": sv["name"], "command": cmd, "why": _norm(st.get("why", ""))[:200]}
+                continue
+            res = ssh_run(sv, cmd)
+            ran.append(dict(res, server=sv["name"], command=cmd, write=False))
+        if plan.get("done", True) or confirm:
+            break
+        previous = "\nشغّلت هذي الأوامر ونتايجها:\n" + "\n".join(
+            "[%s] $ %s\n%s" % (r["server"], r["command"], r["output"][:1500]) for r in ran) + "\n"
+    for k in [k for k, v in SERVER_PENDING.items() if time.time() - v["at"] > 900]:
+        SERVER_PENDING.pop(k, None)
+    return {"ran": ran, "confirm": confirm}
 
 
 def _run_task_safe(uid, t):
@@ -3270,6 +3935,7 @@ def shared_settings(u):
     if shared.get("wake_url") and cfg.get("wake_token"):
         out["wake_url"] = shared["wake_url"]
         out["wake_token"] = cfg["wake_token"]
+    out["flights"] = bool(cfg.get("aeroapi_key"))   # متابعة الرحلات جاهزة؟
     return out
 
 
