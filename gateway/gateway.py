@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.22.0"
+VERSION = "1.22.1"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -240,6 +240,33 @@ def redeem(code, device, ip="", device_id=""):
 
 # ─────────── البوابة ───────────
 
+_HOME_IP = {"at": 0, "ip": ""}
+
+
+def home_public_ip():
+    """عنوان الإنترنت حق البيت (نفس عنوان الماك برا). نحفظه ١٠ دقايق."""
+    if time.time() - _HOME_IP["at"] < 600:
+        return _HOME_IP["ip"]
+    ip = ""
+    for url in ("https://api.ipify.org", "https://ifconfig.me/ip"):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "curl"}), timeout=5) as r:
+                cand = r.read().decode().strip()
+            ipaddress.ip_address(cand)
+            ip = cand
+            break
+        except Exception:
+            try:
+                cand = subprocess.run(["curl", "-fsS", "--max-time", "5", url], capture_output=True, text=True).stdout.strip()
+                ipaddress.ip_address(cand)
+                ip = cand
+                break
+            except Exception:
+                continue
+    _HOME_IP.update(at=time.time(), ip=ip)
+    return ip
+
+
 class Gateway(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "PrivateAI-Gateway/1"
@@ -311,6 +338,9 @@ class Gateway(BaseHTTPRequestHandler):
     def admin_blocked(self, method, path):
         """عمليات حساسة: من البيت أو Tailscale بس، مو من الرابط العام."""
         if not self.is_public():
+            return False
+        # جوالك في البيت بس طلب عن طريق رابط Funnel: نفس عنوان الإنترنت حق البيت = من البيت
+        if home_public_ip() and self.client_ip() == home_public_ip():
             return False
         write = method not in ("GET", "HEAD")
         if path in ("/gateway/pair-code", "/gateway/ollama-lock") or path.startswith("/gateway/users"):
