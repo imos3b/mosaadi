@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.23.0"
+VERSION = "1.25.1"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -412,6 +412,20 @@ class Gateway(BaseHTTPRequestHandler):
                 return self.tasks_api(u, method, path)
             if path.startswith("/gateway/servers"):
                 return self.servers_api(u, method, path)
+            if path.startswith("/gateway/automations"):
+                return self.automations_api(u, method)
+            if path == "/gateway/readlater":
+                return self.readlater_api(u, method)
+            if path == "/gateway/eta" and method == "POST":
+                return self.eta_api(u)
+            if path == "/gateway/me/home" and method == "POST":
+                req = json.loads(self.body() or b"{}")
+                try:
+                    home = None if req.get("clear") else {"lat": round(float(req["lat"]), 5), "lng": round(float(req["lng"]), 5)}
+                except (KeyError, TypeError, ValueError):
+                    return self.error(400, "الموقع غلط.")
+                update_user(u["id"], lambda x: x.update(home=home) if home else x.pop("home", None))
+                return self.reply(200, {"home": bool(home)})
             if path == "/gateway/calendar/parse" and method == "POST":
                 return self.calendar_parse(u)
             if path == "/gateway/me/archive" and method == "DELETE":
@@ -759,6 +773,59 @@ class Gateway(BaseHTTPRequestHandler):
             return self.reply(200, {"started": True})
         return self.error(404, "مو موجود.")
 
+    # ── الأتمتة ──
+    def automations_api(self, u, method):
+        if not has(u, "chat"):
+            return self.error(403, "ما عندك صلاحية.")
+        if method == "POST":
+            req = json.loads(self.body() or b"{}")
+            key = str(req.get("key", ""))
+            d = next((x for x in AUTO_DEFS if x[0] == key), None)
+            if not d:
+                return self.error(400, "مو موجودة.")
+            if d[2] and u["role"] != "owner":
+                return self.error(403, "للمالك بس.")
+            auto_set(u["id"], key, bool(req.get("enabled")), req)
+        if method == "DELETE":
+            req = json.loads(self.body() or b"{}")
+            bid = str(req.get("booking", ""))
+            path = _mem_file(u["id"], "bookings")
+            save(path, [b for b in load(path, []) if b["id"] != bid])
+        return self.reply(200, auto_listing(find_user_by_id(u["id"])))
+
+    def readlater_api(self, u, method):
+        if not has(u, "chat"):
+            return self.error(403, "ما عندك صلاحية.")
+        if method == "POST":
+            req = json.loads(self.body() or b"{}")
+            if not (req.get("url") or req.get("text")):
+                return self.error(400, "ما فيه شي أحفظه.")
+            n = readlater_add(u["id"], req)
+            return self.reply(200, {"count": n})
+        return self.reply(200, {"items": [{k: v for k, v in x.items() if k != "text"} for x in load(_mem_file(u["id"], "readlater"), [])]})
+
+    def eta_api(self, u):
+        """وقت الطريق من موقعك الحين (التطبيق يرسله) لحجز أو عنوان."""
+        req = json.loads(self.body() or b"{}")
+        try:
+            origin = (float(req["lat"]), float(req["lng"]))
+        except (KeyError, TypeError, ValueError):
+            return self.error(400, "الموقع غلط.")
+        b = next((x for x in load(_mem_file(u["id"], "bookings"), []) if x["id"] == str(req.get("booking", ""))), None)
+        dest = booking_dest(u["id"], b) if b else str(req.get("dest", ""))[:200]
+        if not dest:
+            return self.error(400, "ما أعرف وين المكان.")
+        mins, src = eta_minutes(origin, dest)
+        if mins is None:
+            return self.error(422, src)
+        out = {"minutes": mins, "source": src, "map_url": maps_url(dest)}
+        if b:
+            st = booking_start(u["id"], b)
+            if st > 0:
+                out["leave_at"] = int(st - booking_buffer(b) * 60 - mins * 60 - 5 * 60)
+                out["buffer"] = booking_buffer(b)
+        return self.reply(200, out)
+
     # ── «حط موعد مع سالم الأحد ٨ المسا»: يفهم الموعد، والجوال يضيفه لتقويمه بعد ما تأكد ──
     def calendar_parse(self, u):
         if not has(u, "chat"):
@@ -828,7 +895,9 @@ class Gateway(BaseHTTPRequestHandler):
         if parts == ["confirm"] and method == "POST":
             req = json.loads(self.body() or b"{}")
             pend = SERVER_PENDING.pop(str(req.get("id", "")), None)
-            if not pend or pend["uid"] != u["id"] or time.time() - pend["at"] > 900:
+            if pend and pend.get("ttl", 900) > 900:
+                _save_pending()
+            if not pend or pend["uid"] != u["id"] or time.time() - pend["at"] > pend.get("ttl", 900):
                 return self.error(410, "انتهى وقت التأكيد. اطلبها مرة ثانية.")
             if req.get("cancel"):
                 return self.reply(200, {"cancelled": True})
@@ -1212,6 +1281,13 @@ class Gateway(BaseHTTPRequestHandler):
                             shared[k] = v
                         else:
                             shared.pop(k, None)
+                if "google_maps_key" in req:
+                    # مفتاح Google Maps لوقت الطلعة مع الزحمة: على الماك بس
+                    v = re.sub(r"[^A-Za-z0-9_\-]", "", str(req["google_maps_key"] or ""))[:80]
+                    if v:
+                        cfg["google_maps_key"] = v
+                    else:
+                        cfg.pop("google_maps_key", None)
                 if "aeroapi_key" in req:
                     # مفتاح FlightAware لمتابعة الرحلات: يتخزّن على الماك وما يرجع لأي جهاز
                     v = re.sub(r"[^A-Za-z0-9]", "", str(req["aeroapi_key"] or ""))[:80]
@@ -2798,6 +2874,8 @@ def task_next_run(t, after=None):
     after = after or time.time()
     if t.get("kind") == "flight":
         return flight_next_check(t, after)
+    if t.get("kind") == "watch":
+        return 0   # يشتغل لما يطيح سيرفر، مو بموعد
     try:
         hh, mm = [int(x) for x in str(t.get("time", "07:00")).split(":")[:2]]
     except ValueError:
@@ -2825,6 +2903,8 @@ def task_next_run(t, after=None):
 def describe_schedule(t):
     if t.get("kind") == "flight":
         return "رحلة %s · %s" % (t.get("flight", ""), t.get("date", ""))
+    if t.get("kind") == "watch":
+        return "على طول · قراءة بس"
     tm = t.get("time", "07:00")
     if t.get("repeat") == "daily":
         return "كل يوم · " + tm
@@ -2838,7 +2918,7 @@ def clean_task(raw, old=None):
     for k in ("title", "prompt"):
         if k in raw:
             t[k] = _norm(raw[k])[:600 if k == "prompt" else 80]
-    if raw.get("kind") in ("ai", "reminder", "flight", "email"):
+    if raw.get("kind") in ("ai", "reminder", "flight", "email") + AUTO_KINDS:
         t["kind"] = raw["kind"]
     if raw.get("flight"):
         t["flight"] = re.sub(r"[^A-Z0-9]", "", str(raw["flight"]).upper())[:8]
@@ -2856,6 +2936,21 @@ def clean_task(raw, old=None):
             t[k] = bool(raw[k])
     if raw.get("model") is not None:
         t["model"] = str(raw["model"])[:80]
+    if raw.get("mark_read") in ("none", "except_reply", "all"):
+        t["mark_read"] = raw["mark_read"]
+    for k in EMAIL_FLAGS:
+        if k in raw:
+            t[k] = bool(raw[k])
+    if "backup_server" in raw:
+        t["backup_server"] = re.sub(r"[^0-9a-f]", "", str(raw["backup_server"] or ""))[:16]
+    if "backup_path" in raw:
+        v = str(raw["backup_path"] or "").strip().rstrip("/")
+        t["backup_path"] = v if SAFE_PATH.match(v) else ""
+    if "backup_hours" in raw:
+        try:
+            t["backup_hours"] = min(max(int(raw["backup_hours"]), 1), 24 * 14)
+        except (TypeError, ValueError):
+            pass
     t.setdefault("id", secrets.token_hex(4))
     t.setdefault("kind", "ai")
     t.setdefault("repeat", "daily")
@@ -2869,6 +2964,7 @@ def clean_task(raw, old=None):
         t["date"] = datetime.date.today().isoformat()
     if t["kind"] == "email":
         t["search"] = False
+        t.setdefault("mark_read", "except_reply")
         if not t.get("title"):
             t["title"] = "ملخص الإيميل"
     if t["kind"] == "flight":
@@ -2876,6 +2972,11 @@ def clean_task(raw, old=None):
         t["search"] = False
         if not t.get("title"):
             t["title"] = "رحلة " + t.get("flight", "")
+    if t["kind"] == "watch":
+        t["repeat"] = "daily"
+    if t["kind"] == "backup":
+        t.setdefault("backup_path", "/opt/bitwarden/bwdata/mssql/backups")
+        t.setdefault("backup_hours", 26)
     t["next_run"] = int(task_next_run(t)) if t["enabled"] else 0
     if t["kind"] == "flight" and t["enabled"] and not t.get("last_run"):
         t["next_run"] = int(time.time())   # أول فحص على طول
@@ -2983,7 +3084,7 @@ def start_file(path, key, name):
 
 
 def start_video(url):
-    key = hashlib.sha1((url.split("?")[0] + "#v2").encode()).hexdigest()[:16]   # v2: نسخ نص الصور كامل
+    key = hashlib.sha1((url.split("?")[0] + "#v3").encode()).hexdigest()[:16]   # v3: ما نخبّي فشل سماع الصوت
     cache = os.path.join(MEMDIR, "video-%s.json" % key)
     old = VIDEO_JOBS.get(key)
     if old and old.get("status") not in ("error",):
@@ -3137,7 +3238,7 @@ def media_parts(job, work, path, duration, ffmpeg, ffprobe):
     kinds = {s.get("codec_type") for s in info.get("streams", [])}
 
     # ١) الكلام
-    segments, language = [], None
+    segments, language, heard_error, loud = [], None, "", None
     py = whisper_python()
     if "audio" in kinds and py:
         job["status"] = "listening"
@@ -3145,8 +3246,15 @@ def media_parts(job, work, path, duration, ffmpeg, ffprobe):
         wav = os.path.join(work, "audio.wav")
         subprocess.run([ffmpeg, "-y", "-v", "error", "-i", path, "-vn", "-ac", "1", "-ar", "16000", wav],
                        check=True, timeout=600)
+        # كم الصوت عالي؟ عشان نفرّق بين «ساكت» و«فيه صوت وما طلع كلام»
+        vd = subprocess.run([ffmpeg, "-v", "info", "-i", wav, "-af", "volumedetect", "-f", "null", "-"],
+                            capture_output=True, text=True, timeout=300)
+        m = re.search(r"mean_volume:\s*(-?[\d.]+) dB", vd.stderr or "")
+        loud = float(m.group(1)) if m else None
+        errlog = os.path.join(work, "whisper.err")
+        errf = open(errlog, "w")
         proc = subprocess.Popen([py, "-u", "-c", WHISPER_SCRIPT, wav, WHISPER_MODEL],
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                                stdout=subprocess.PIPE, stderr=errf, text=True)
         out = None
         deadline = time.time() + max(600, duration * 3)
         for line in proc.stdout:
@@ -3160,8 +3268,16 @@ def media_parts(job, work, path, duration, ffmpeg, ffprobe):
                 proc.kill()
                 raise VideoError("سماع الفيديو طوّل مرة.")
         proc.wait(timeout=30)
+        errf.close()
         if out:
             segments, language = out.get("segments", []), out.get("language")
+            # Whisper أحياناً يطلّع جمل وهمية على الصمت («شكراً للمشاهدة»…)
+            segments = [sg for sg in segments if sg["text"] and not re.fullmatch(r"[\s.…♪]*", sg["text"])]
+        else:
+            with open(errlog) as f:
+                tail = [l.strip() for l in f.read().splitlines() if l.strip()][-1:]
+            heard_error = (tail[0] if tail else "Whisper وقف بدون سبب")[:160]
+            sys.stderr.write("whisper: %s\n" % heard_error)
         job["heard"] = bool(segments)
     job["language"] = language
 
@@ -3172,8 +3288,9 @@ def media_parts(job, work, path, duration, ffmpeg, ffprobe):
         job["status"] = "watching"
         n = 4 if duration <= 60 else 6
         images = []
-        for i in range(n):
-            t = duration * (i + 0.5) / n
+        # لقطة من أول ثانيتين: العنوان المكتوب (زي عناوين الأخبار) غالباً يكون هنا
+        times = [min(1.5, duration * 0.05)] + [duration * (i + 0.5) / n for i in range(n)]
+        for i, t in enumerate(times):
             jpg = os.path.join(work, "f%d.jpg" % i)
             subprocess.run([ffmpeg, "-y", "-v", "error", "-ss", "%.2f" % t, "-i", path, "-frames:v", "1",
                             "-vf", "scale=640:-2", "-q:v", "4", jpg], timeout=120)
@@ -3187,6 +3304,8 @@ def media_parts(job, work, path, duration, ffmpeg, ffprobe):
             job["frames"] = len(images)
 
     if not segments and not scenes:
+        if heard_error:
+            raise VideoError("ما قدرت أسمع الصوت: %s" % heard_error)
         if not py:
             raise VideoError("سماع الفيديو مو مركّب على الماك: شغّل mac-setup/whisper/install-whisper.sh")
         if "video" not in kinds:
@@ -3207,10 +3326,20 @@ def media_parts(job, work, path, duration, ffmpeg, ffprobe):
                 break
             lines.append(line)
         parts.append("الكلام في المقطع (%s):\n%s" % (names.get(language, language or "غير معروف"), "\n".join(lines)))
+    elif heard_error:
+        parts.append("ما قدرت أسمع صوت المقطع (خلل تقني: %s)، فلا تقول إنه ما فيه كلام." % heard_error)
+    elif "audio" not in kinds:
+        parts.append("المقطع ما فيه صوت أصلاً.")
+    elif not py:
+        parts.append("ما سمعت الصوت (سماع الفيديو مو مركّب على الماك)، فلا تقول إنه ما فيه كلام.")
+    elif loud is not None and loud > -45:
+        parts.append("فيه صوت في المقطع، بس ما طلع منه كلام واضح (غالباً موسيقى أو ضجيج أو كلام بعيد).")
     else:
         parts.append("ما فيه كلام مسموع في المقطع.")
     if scenes:
         parts.append("اللي يظهر في لقطات من الفيديو:\n" + scenes.strip())
+    parts.append("ملاحظة للملخص: الفيديو جزء من نفس المحتوى (مثل التغريدة). لو النص المرفق يتكلم عن شي (رد فعل، تصريح، موقف) "
+                 "فغالباً هو اللي في الفيديو: اربط بينهم، ولا تقول إن التغريدة ما وضحته وهو ظاهر في الفيديو.")
     return parts
 
 
@@ -3311,6 +3440,11 @@ def run_task(uid, t):
         return run_flight(uid, t)
     if t.get("kind") == "email":
         return run_email(uid, t)
+    runners = {"updates": run_updates, "disk": run_disk, "backup": run_backup, "readlater": run_readlater}
+    if t.get("kind") in runners:
+        return runners[t["kind"]](uid, t)
+    if t.get("kind") == "watch":
+        return diagnose_test(uid, t)
     if t.get("kind") == "reminder":
         text = t.get("prompt") or t.get("title", "")
     else:
@@ -3817,6 +3951,68 @@ def account_label(acc):
     return acc or ""
 
 
+MAIL_MARK_SCRIPT = r"""
+on run argv
+    set d to (current date) - ((item 1 of argv) as integer)
+    set ids to paragraphs of (item 2 of argv)
+    set n to 0
+    with timeout of 1500 seconds
+        tell application "Mail"
+            repeat with acc in accounts
+                if enabled of acc then
+                    set mb to missing value
+                    repeat with nm in {"INBOX", "Inbox", "inbox"}
+                        try
+                            set mb to mailbox (nm as text) of acc
+                            exit repeat
+                        end try
+                    end repeat
+                    if mb is not missing value then
+                        set msgs to (messages of mb whose read status is false and date received > d)
+                        repeat with m in msgs
+                            try
+                                if ids contains (message id of m) then
+                                    set read status of m to true
+                                    set n to n + 1
+                                end if
+                            end try
+                        end repeat
+                    end if
+                end if
+            end repeat
+        end tell
+    end timeout
+    return n
+end run
+"""
+
+
+def mail_mark_read(uid, since_sec, ids):
+    """يعلّم إيميلات محددة كمقروءة في Mail (بالخلفية). ما يحذف ولا ينقل ولا يرسل."""
+    ids = [i.strip().strip("<>") for i in ids if i and "@" in i]
+    if not ids:
+        return
+
+    def work():
+        res = {"at": int(time.time()), "asked": len(ids)}
+        try:
+            r = subprocess.run(["osascript", "-e", MAIL_MARK_SCRIPT, str(int(since_sec)), "\n".join(ids)],
+                               capture_output=True, text=True, timeout=1600)
+            if r.returncode == 0:
+                res["marked"] = int((r.stdout or "0").strip() or 0)
+            else:
+                err = (r.stderr or "").strip()
+                res["error"] = ("البوابة تحتاج إذن تتحكم في Mail (الأتمتة)." if "-1743" in err
+                                else "Mail طوّل في الرد." if "-1712" in err else err[:160])
+        except Exception as e:
+            res["error"] = str(e)[:160]
+        save(_mem_file(uid, "email-marked"), res)
+        if res.get("error"):
+            print("mail mark: %s" % res["error"], file=sys.stderr, flush=True)
+
+    threading.Thread(target=work, daemon=True).start()
+
+
 def run_email(uid, t):
     u = find_user_by_id(uid)
     if not u:
@@ -3849,13 +4045,26 @@ def run_email(uid, t):
                     seen.add(i)
                     bucket.append(dict(emails[i], note=_norm(x.get("note", ""))[:200]))
         ignored = len(emails) - len(seen)
+    extra_lines, extra_items = ([], [])
+    if emails:
+        try:
+            extra_lines, extra_items = email_extras(uid, t, emails, model)
+        except Exception as e:
+            sys.stderr.write("email extras: %s\n" % e)
 
+    mode = t.get("mark_read", "except_reply")
+    reply_ids = {e["id"] for e in reply}
+    to_mark = [e for e in emails if not e["read"] and (mode == "all" or (mode == "except_reply" and e["id"] not in reply_ids))]
+    marking = not err and mode != "none" and bool(to_mark)
     lines = []
+    last_mark = load(_mem_file(uid, "email-marked"), {})
+    if last_mark.get("error") and last_mark.get("at", 0) > (t.get("last_run") or 0) - 60:
+        lines.append("⚠️ المرة اللي فاتت ما قدرت أعلّم الإيميلات كمقروءة: %s" % last_mark["error"])
     if err:
         lines.append("⚠️ " + err)
     elif not emails:
         lines.append("ما وصلك إيميل جديد.")
-    else:
+    elif mode == "none":
         lines.append("**%d إيميل جديد**" % len(emails))
         if reply:
             lines.append("\n**يحتاج رد منك (%d)**" % len(reply))
@@ -3864,10 +4073,28 @@ def run_email(uid, t):
             lines.append("\n**مهم للعلم (%d)**" % len(info))
             lines += ["- %s: %s" % (e["name"], e["note"] or e["subject"]) for e in info]
         lines.append("\nتجاهلت %d (إعلانات ونشرات)." % ignored)
+    else:
+        # المختصر: اللي يحتاج رد بس، والباقي عدد
         if reply:
-            lines.append("\nتقدر تقول في المحادثة: «اكتب رد لإيميل %s»." % reply[0]["name"])
+            lines.append("**يحتاج رد منك (%d)**" % len(reply))
+            lines += ["- **%s** · _%s_: %s" % (e["name"], account_label(e["account"]), e["note"] or e["subject"]) for e in reply]
+        else:
+            lines.append("ما فيه شي يحتاج رد منك.")
+        if marking:
+            lines.append("\n✓ بتصير مقروءة: %d إيميل (%d للعلم و%d إعلان)" % (
+                len(to_mark), sum(1 for e in to_mark if e["id"] in {x["id"] for x in info}),
+                sum(1 for e in to_mark if e["id"] not in {x["id"] for x in info} and e["id"] not in reply_ids)))
+            if mode == "all" and reply:
+                lines[-1] = "\n✓ بتصير مقروءة: %d إيميل، ومنها اللي تحتاج رد" % len(to_mark)
+    if extra_lines:
+        lines.append("\n**الحجوزات والفواتير والشحنات**")
+        lines += extra_lines
+    if reply and not err:
+        lines.append("\nتقدر تقول في المحادثة: «اكتب رد لإيميل %s»." % reply[0]["name"])
+    if marking:
+        mail_mark_read(uid, since + 300, [e["id"] for e in to_mark])
     text = "\n".join(lines)
-    run = {"at": int(time.time()), "text": text, "sources": []}
+    run = {"at": int(time.time()), "text": text, "sources": [], "items": extra_items}
     path = _mem_file(uid, "task-" + re.sub(r"[^0-9a-f]", "", t["id"]))
     runs = load(path, [])
     runs.insert(0, run)
@@ -3896,6 +4123,8 @@ def run_email(uid, t):
         body = "ما فيه شي يحتاج رد · مهم للعلم: %d" % len(info)
     else:
         body = "ما فيه شي مهم (%d إيميل جديد)." % len(emails) if emails else "ما وصلك إيميل جديد."
+    if marking:
+        body += " · بتصير مقروءة: %d" % len(to_mark)
     send_push(uid, t.get("title") or "ملخص الإيميل", body[:180], {"open": "task", "task": t["id"]})
     return run
 
@@ -4037,9 +4266,924 @@ def servers_ask(uid, q, model, servers):
             break
         previous = "\nشغّلت هذي الأوامر ونتايجها:\n" + "\n".join(
             "[%s] $ %s\n%s" % (r["server"], r["command"], r["output"][:1500]) for r in ran) + "\n"
-    for k in [k for k, v in SERVER_PENDING.items() if time.time() - v["at"] > 900]:
+    for k in [k for k, v in SERVER_PENDING.items() if time.time() - v["at"] > v.get("ttl", 900)]:
         SERVER_PENDING.pop(k, None)
     return {"ran": ran, "confirm": confirm}
+
+
+# ══ الأتمتة: تشخيص السيرفرات، التحديثات، المساحة، النسخ الاحتياطي، اقرأها بعدين، الحجوزات ══
+AUTO_KINDS = ("watch", "updates", "disk", "backup", "readlater")
+AUTO_DEFS = [
+    # key, العنوان, للمالك بس, الإعداد الافتراضي
+    ("watch", "تشخيص لما يطيح سيرفر", True, {"repeat": "daily", "time": "00:00"}),
+    ("updates", "فحص التحديثات", True, {"repeat": "weekly", "days": [5], "time": "10:00"}),
+    ("disk", "تقرير المساحة والأقراص", True, {"repeat": "weekly", "days": [5], "time": "10:00"}),
+    ("backup", "التأكد من النسخ الاحتياطي", True, {"repeat": "daily", "time": "08:00"}),
+    ("bills", "الفواتير والاشتراكات", True, None),
+    ("shipments", "متابعة الشحنات", True, None),
+    ("bookings", "الحجوزات ووقت الطلعة", True, None),
+    ("readlater", "اقرأها بعدين", False, {"repeat": "daily", "time": "21:00"}),
+]
+EMAIL_FLAGS = ("bills", "shipments", "bookings")
+SAFE_PATH = re.compile(r"^/[A-Za-z0-9/_.\-]{1,200}$")
+
+
+def _task_runs_add(uid, t, run, keep=30):
+    path = _mem_file(uid, "task-" + re.sub(r"[^0-9a-f]", "", t["id"]))
+    runs = load(path, [])
+    runs.insert(0, run)
+    save(path, runs[:keep])
+
+
+def _task_done(uid, t, text=None):
+    def done(x):
+        for task in x.get("tasks", []):
+            if task["id"] == t["id"]:
+                task["last_run"] = int(time.time())
+                if text is not None:
+                    task["last_text"] = re.sub(r"[*_]", "", text)[:300]
+                task["next_run"] = int(task_next_run(task)) if task.get("enabled") else 0
+                task.pop("running_since", None)
+    update_user(uid, done)
+
+
+def pending_action(uid, sv, cmd, why, ttl=3 * 24 * 3600):
+    """أمر تغيير جاهز ينتظر «نفّذ» منك (من التشخيص أو التحديثات)."""
+    pid = secrets.token_hex(6)
+    SERVER_PENDING[pid] = {"uid": uid, "server": sv["id"], "command": cmd, "at": time.time(), "ttl": ttl}
+    _save_pending()
+    return {"id": pid, "server": sv["name"], "command": cmd, "why": why}
+
+
+PENDING_FILE = os.path.join(HOME, "server-pending.json")
+
+
+def _save_pending():
+    # الأوامر اللي تنتظر تأكيد تبقى حتى لو انعادت البوابة
+    keep = {k: v for k, v in SERVER_PENDING.items() if v.get("ttl", 900) > 900}
+    try:
+        save(PENDING_FILE, keep)
+    except Exception:
+        pass
+
+
+def _load_pending():
+    for k, v in (load(PENDING_FILE, {}) or {}).items():
+        if time.time() - v.get("at", 0) < v.get("ttl", 900):
+            SERVER_PENDING.setdefault(k, v)
+
+
+# ── ١. تشخيص لما يطيح سيرفر (يتابع Uptime Kuma من البوابة نفسها) ──
+KUMA_STATE = {}   # monitor id → {"name", "down": عدد الفحوصات، "diag": وقت التشخيص}
+
+DIAG_PROMPT = """خدمة «{name}» في Uptime Kuma ما ترد من {minutes} دقايق.
+هذي أوامر شغّلتها على السيرفرات ونتايجها:
+{outputs}
+
+وش السبب المحتمل؟ ووش الحل؟ بالعامية السعودية وباختصار.
+رد بـ JSON بس: {"cause": "جملة وحدة", "suggestion": "جملة وحدة أو فاضي لو ما فيه حل واضح"}"""
+
+
+def kuma_watch_users():
+    return [u for u in load(USERS, {"users": []})["users"]
+            if u.get("role") == "owner" and any(t.get("kind") == "watch" and t.get("enabled") for t in u.get("tasks", []))]
+
+
+def kuma_watcher():
+    while True:
+        time.sleep(60)
+        try:
+            users = kuma_watch_users()
+            if not users:
+                continue
+            cfg = load(CONFIG, {})
+            base = (cfg.get("upstreams") or {}).get("kuma", "").rstrip("/")
+            slug = (cfg.get("shared") or {}).get("kuma_slug")
+            if not base or not slug:
+                continue
+            page = _get_json("%s/api/status-page/%s" % (base, slug))
+            names = {str(m["id"]): m["name"] for g in page.get("publicGroupList", []) for m in g.get("monitorList", [])}
+            beats = _get_json("%s/api/status-page/heartbeat/%s" % (base, slug)).get("heartbeatList", {})
+            for mid, name in names.items():
+                hb = beats.get(mid) or []
+                if not hb:
+                    continue
+                st = KUMA_STATE.setdefault(mid, {"name": name, "down": 0, "diag": 0, "since": 0})
+                if hb[-1].get("status") == 0:
+                    st["down"] += 1
+                    st["since"] = st["since"] or time.time()
+                    if st["down"] >= 2 and not st["diag"]:
+                        st["diag"] = time.time()
+                        for u in users:
+                            threading.Thread(target=diagnose_down, args=(u["id"], name, st["since"]), daemon=True).start()
+                elif hb[-1].get("status") == 1:
+                    if st["diag"]:
+                        mins = int((time.time() - st["since"]) / 60)
+                        for u in users:
+                            t = next((x for x in u.get("tasks", []) if x.get("kind") == "watch"), None)
+                            if t:
+                                text = "✅ %s رجع يشتغل (كان واقف %d دقيقة)" % (name, max(mins, 1))
+                                _task_runs_add(u["id"], t, {"at": int(time.time()), "text": text, "sources": []})
+                                send_push(u["id"], name, text, {"open": "task", "task": t["id"]})
+                    st.update(down=0, diag=0, since=0)
+        except Exception as e:
+            sys.stderr.write("kuma watch: %s\n" % e)
+
+
+def diagnose_down(uid, name, since):
+    u = find_user_by_id(uid)
+    t = next((x for x in (u or {}).get("tasks", []) if x.get("kind") == "watch"), None)
+    if not u or not t:
+        return
+    servers = load(CONFIG, {}).get("servers", [])
+    model = pick_local_model(u.get("last_model", ""))
+    mins = max(int((time.time() - since) / 60), 1)
+    actions, details, cause, sugg = [], [], "", ""
+    if not servers:
+        cause = "ما أقدر أشخّص: ما أضفت سيرفرات للبوابة (الإعدادات ← السيرفرات)."
+    elif not model:
+        cause = "ما فيه موديل محلي شغّال أشخّص فيه."
+    else:
+        q = ("الخدمة «%s» في Uptime Kuma ما ترد من %d دقايق. شخّص السبب في السيرفر المناسب: الحاويات والخدمات "
+             "والقرص والذاكرة وآخر السجلات. ولو فيه حل واضح (تشغيل حاوية، إعادة تشغيل خدمة، تنظيف مساحة) اقترح أمر تغيير واحد."
+             % (name, mins))
+        res = servers_ask(uid, q, model, servers)
+        details = [{"server": r["server"], "command": r["command"], "output": r["output"][:800]} for r in res.get("ran", [])]
+        if res.get("confirm"):
+            c = res["confirm"]
+            if c["id"] in SERVER_PENDING:
+                SERVER_PENDING[c["id"]]["ttl"] = 24 * 3600
+                _save_pending()
+            actions.append(c)
+        outputs = "\n".join("[%s] $ %s\n%s" % (d["server"], d["command"], d["output"]) for d in details)[:9000]
+        try:
+            out = ask_json(model, DIAG_PROMPT.replace("{name}", name).replace("{minutes}", str(mins))
+                           .replace("{outputs}", outputs or "(ما قدرت أشغّل أوامر)"), timeout=300)
+            cause, sugg = _norm(out.get("cause", ""))[:300], _norm(out.get("suggestion", ""))[:300]
+        except Exception as e:
+            cause = res.get("error") or "ما قدرت أحلل النتايج: %s" % e
+    lines = ["**%s ما يرد**" % name]
+    if cause:
+        lines.append("السبب المحتمل: " + cause)
+    if sugg:
+        lines.append("الاقتراح: " + sugg)
+    text = "\n".join(lines)
+    _task_runs_add(uid, t, {"at": int(time.time()), "text": text, "sources": [], "actions": actions, "details": details})
+    _task_done(uid, t, text)
+    send_push(uid, "%s ما يرد" % name, (cause or "شيّك عليه")[:180], {"open": "task", "task": t["id"]})
+
+
+def diagnose_test(uid, t):
+    """«نفّذها الحين»: يشيّك على Uptime Kuma الحين، ويشخّص اللي واقف."""
+    cfg = load(CONFIG, {})
+    base = (cfg.get("upstreams") or {}).get("kuma", "").rstrip("/")
+    slug = (cfg.get("shared") or {}).get("kuma_slug")
+    if not base or not slug:
+        text = "Uptime Kuma مو مربوط بالبوابة (رابطه وslug صفحة الحالة)."
+    else:
+        try:
+            page = _get_json("%s/api/status-page/%s" % (base, slug))
+            names = {str(m["id"]): m["name"] for g in page.get("publicGroupList", []) for m in g.get("monitorList", [])}
+            beats = _get_json("%s/api/status-page/heartbeat/%s" % (base, slug)).get("heartbeatList", {})
+            down = [n for mid, n in names.items() if (beats.get(mid) or [{}])[-1].get("status") == 0]
+        except Exception as e:
+            down, names, text = [], {}, "ما قدرت أوصل لـ Uptime Kuma (%s)" % type(e).__name__
+        else:
+            if down:
+                for n in down[:2]:
+                    diagnose_down(uid, n, time.time() - 120)
+                return {"text": ""}
+            text = "✅ كل السيرفرات شغالة (%d)" % len(names)
+    _task_runs_add(uid, t, {"at": int(time.time()), "text": text, "sources": []})
+    _task_done(uid, t, text)
+    return {"text": text}
+
+
+# ── ٢. فحص التحديثات (Docker وApt) ──
+def registry_digest(image):
+    """بصمة آخر نسخة من الصورة في الـ registry (بدون تنزيل)."""
+    if "@" in image:
+        return None
+    name, tag = image, "latest"
+    last = image.rsplit("/", 1)[-1]
+    if ":" in last:
+        name, tag = image.rsplit(":", 1)
+    parts = name.split("/")
+    if len(parts) > 1 and ("." in parts[0] or ":" in parts[0] or parts[0] == "localhost"):
+        reg, repo = parts[0], "/".join(parts[1:])
+    else:
+        reg, repo = "registry-1.docker.io", name if "/" in name else "library/" + name
+    if reg == "docker.io":
+        reg = "registry-1.docker.io"
+    url = "https://%s/v2/%s/manifests/%s" % (reg, repo, tag)
+    accept = ", ".join(["application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json",
+                        "application/vnd.docker.distribution.manifest.v2+json", "application/vnd.oci.image.manifest.v1+json"])
+
+    def head(auth=None):
+        h = {"Accept": accept, "User-Agent": "Mosaadi"}
+        if auth:
+            h["Authorization"] = auth
+        return urllib.request.urlopen(urllib.request.Request(url, headers=h, method="HEAD"), timeout=15)
+    try:
+        r = head()
+    except urllib.error.HTTPError as e:
+        if e.code != 401:
+            return None
+        m = dict(re.findall(r'(\w+)="([^"]*)"', e.headers.get("WWW-Authenticate", "")))
+        if not m.get("realm"):
+            return None
+        q = {k: m[k] for k in ("service", "scope") if m.get(k)}
+        q.setdefault("scope", "repository:%s:pull" % repo)
+        tok = _get_json(m["realm"] + "?" + urllib.parse.urlencode(q), timeout=15)
+        try:
+            r = head("Bearer " + (tok.get("token") or tok.get("access_token") or ""))
+        except urllib.error.HTTPError:
+            return None
+    except Exception:
+        return None
+    return r.headers.get("Docker-Content-Digest")
+
+
+def run_updates(uid, t):
+    servers = load(CONFIG, {}).get("servers", [])
+    lines, actions, found = [], [], 0
+    for sv in servers:
+        notes, items = [], []
+        r = ssh_run(sv, "docker ps --format '{{.Names}}|{{.Image}}|{{.Label \"com.docker.compose.project.working_dir\"}}'", timeout=40)
+        out = r["output"] if r["ok"] else ""
+        if not r["ok"] and "permission denied" in r["output"].lower():
+            notes.append("ما عندي صلاحية Docker")
+        rows = [x.split("|") for x in out.splitlines() if x.count("|") == 2]
+        images = sorted({x[1] for x in rows})
+        local = {}
+        if images:
+            ins = ssh_run(sv, "docker image inspect --format '{{json .RepoTags}}|{{json .RepoDigests}}' "
+                          + " ".join("'%s'" % i for i in images if re.match(r"^[A-Za-z0-9._/:@\-]+$", i)), timeout=40)
+            for line in ins["output"].splitlines() if ins["ok"] else []:
+                try:
+                    tags, digs = line.split("|", 1)
+                    for tg in json.loads(tags) or []:
+                        local[tg] = {d.split("@", 1)[-1] for d in (json.loads(digs) or [])}
+                except Exception:
+                    continue
+        stale_dirs, manual = {}, []
+        for name, image, wd in rows:
+            ref = image if (":" in image.rsplit("/", 1)[-1] or "@" in image) else image + ":latest"
+            have = local.get(ref) or local.get(image)
+            if not have:
+                continue
+            remote = registry_digest(image)
+            if remote and remote not in have:
+                items.append(name)
+                if wd and SAFE_PATH.match(wd):
+                    stale_dirs.setdefault(wd, []).append(name)
+                else:
+                    manual.append(name)
+        ap = ssh_run(sv, "apt list --upgradable 2>/dev/null", timeout=40)
+        apt_n = sum(1 for x in ap["output"].splitlines() if "/" in x and "upgradable" in x) if ap["ok"] else 0
+        if items or apt_n:
+            found += 1
+            desc = []
+            if items:
+                desc.append("حاويات: " + "، ".join(items))
+            if apt_n:
+                desc.append("النظام (%d حزمة)" % apt_n)
+            lines.append("- **%s**: %s" % (sv["name"], " · ".join(desc)) + (" · تحديث يدوي: %s" % "، ".join(manual) if manual else ""))
+            for wd, names in stale_dirs.items():
+                actions.append(pending_action(uid, sv, "cd %s && docker compose pull && docker compose up -d" % wd,
+                                              "تحديث %s" % "، ".join(names)))
+            if apt_n:
+                actions.append(pending_action(uid, sv, "sudo -n apt-get update && sudo -n apt-get -y upgrade",
+                                              "تحديث النظام (%d حزمة)" % apt_n))
+        elif notes:
+            lines.append("- %s: %s" % (sv["name"], "، ".join(notes)))
+    if not servers:
+        text = "ما فيه سيرفرات مضافة للبوابة."
+    elif found:
+        text = "**تحديثات متوفرة (%d)**\n" % found + "\n".join(lines)
+    else:
+        text = "كل شي محدّث ✓" + ("\n" + "\n".join(lines) if lines else "")
+    _task_runs_add(uid, t, {"at": int(time.time()), "text": text, "sources": [], "actions": actions})
+    _task_done(uid, t, text)
+    if found:
+        send_push(uid, t.get("title") or "فحص التحديثات", "تحديثات متوفرة في %d سيرفر" % found, {"open": "task", "task": t["id"]})
+    return {"text": text}
+
+
+# ── ٣. تقرير المساحة والأقراص ──
+def _df_rows(out):
+    rows = []
+    for line in out.splitlines()[1:]:
+        f = line.split()
+        if len(f) < 6 or not f[1].isdigit():
+            continue
+        size, used, avail, mnt = int(f[1]), int(f[2]), int(f[3]), " ".join(f[5:])
+        if size < 5 * 1024 * 1024 or re.match(r"^/(boot|snap|run|dev|sys|proc|tmp|var/lib/docker)", mnt):
+            continue
+        rows.append({"mount": mnt, "size": size, "used": used, "avail": avail})
+    return rows
+
+
+def _gb(kb):
+    return "%.0fGB" % (kb / 1024 / 1024) if kb >= 1024 * 1024 else "%.0fMB" % (kb / 1024)
+
+
+def run_disk(uid, t):
+    servers = load(CONFIG, {}).get("servers", [])
+    hist_path = _mem_file(uid, "disk-history")
+    hist = load(hist_path, {})
+    now = time.time()
+    items, warn, lines = [], 0, []
+    targets = [(None, "الماك ميني")] + [(sv, sv["name"]) for sv in servers]
+    for sv, label in targets:
+        if sv is None:
+            try:
+                du = shutil.disk_usage("/System/Volumes/Data" if os.path.exists("/System/Volumes/Data") else "/")
+                rows = [{"mount": "/", "size": du.total // 1024, "used": du.used // 1024, "avail": du.free // 1024}]
+            except Exception:
+                rows = []
+            smart = []
+        else:
+            r = ssh_run(sv, "df -P -k -x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs", timeout=30)
+            if not r["ok"]:
+                r = ssh_run(sv, "df -P -k", timeout=30)
+            if not r["ok"]:
+                lines.append("- %s: ما قدرت أوصل" % label)
+                continue
+            rows = _df_rows(r["output"])
+            if any(x["mount"].startswith("/volume") for x in rows):
+                rows = [x for x in rows if x["mount"] != "/"]   # Synology: قسم النظام الصغير ما يهم
+            smart = []
+            sc = ssh_run(sv, "sudo -n smartctl --scan", timeout=20)
+            if sc["ok"]:
+                for dev in re.findall(r"^(/dev/\S+)", sc["output"], re.M)[:8]:
+                    h = ssh_run(sv, "sudo -n smartctl -H %s" % dev, timeout=30)
+                    if re.search(r"PASSED|: OK", h["output"]):
+                        smart.append((dev, True))
+                    elif h["ok"] or "FAILED" in h["output"]:
+                        smart.append((dev, False))
+        for x in rows:
+            key = "%s|%s" % (label, x["mount"])
+            pts = hist.setdefault(key, [])
+            pts.append([int(now), x["used"]])
+            del pts[:-12]
+            pct = int(round(100 * x["used"] / max(x["used"] + x["avail"], 1)))
+            old = next((p for p in reversed(pts[:-1]) if now - p[0] >= 5 * 86400), None) or (pts[0] if len(pts) > 1 else None)
+            sub = "%d%% · فاضي %s" % (pct, _gb(x["avail"]))
+            eta_days = None
+            if old and now - old[0] > 3600:
+                per_day = (x["used"] - old[1]) / ((now - old[0]) / 86400)
+                week = per_day * 7
+                if abs(week) >= 1024 * 1024:
+                    sub += " · %s%s هالأسبوع" % ("+" if week > 0 else "−", _gb(abs(week)))
+                if per_day > 0:
+                    eta_days = x["avail"] / per_day
+            bad = pct >= 90 or (eta_days is not None and eta_days < 30)
+            if eta_days is not None and eta_days < 60:
+                sub += " · بيمتلي بعد %d يوم تقريباً" % max(int(eta_days), 1)
+            warn += bad
+            name = label if x["mount"] in ("/",) or len(rows) == 1 else "%s %s" % (label, x["mount"])
+            items.append({"type": "disk", "title": name, "sub": sub, "percent": pct, "warn": bad})
+        bad_disks = [d for d, ok in smart if not ok]
+        if bad_disks:
+            warn += 1
+            lines.append("- ⚠️ %s: قرص فيه مشكلة (SMART): %s" % (label, "، ".join(bad_disks)))
+        elif smart:
+            lines.append("- %s: الأقراص سليمة (SMART)" % label)
+    save(hist_path, hist)
+    bk = load(_mem_file(uid, "backup-last"), {})
+    if bk:
+        items.append({"type": "backup", "title": "النسخ الاحتياطي", "sub": bk.get("summary", ""), "warn": not bk.get("ok")})
+    text = "**المساحة**\n" + "\n".join("- %s: %s" % (i["title"], i["sub"]) for i in items if i["type"] == "disk")
+    if lines:
+        text += "\n\n**الأقراص**\n" + "\n".join(lines)
+    if bk:
+        text += "\n\n" + ("✓ " if bk.get("ok") else "⚠️ ") + "النسخ الاحتياطي: " + bk.get("summary", "")
+    _task_runs_add(uid, t, {"at": int(now), "text": text, "sources": [], "items": items})
+    _task_done(uid, t, text)
+    send_push(uid, t.get("title") or "تقرير المساحة", ("⚠️ فيه %d تنبيه" % warn) if warn else "كل شي تمام ✓",
+              {"open": "task", "task": t["id"]})
+    return {"text": text}
+
+
+# ── ٤. التأكد من النسخ الاحتياطي ──
+def run_backup(uid, t):
+    servers = load(CONFIG, {}).get("servers", [])
+    sv = next((x for x in servers if x["id"] == t.get("backup_server")), None)
+    path = t.get("backup_path", "")
+    hours = int(t.get("backup_hours") or 26)
+    last_path = _mem_file(uid, "backup-last")
+    prev = load(last_path, {})
+    res = {"at": int(time.time()), "ok": False}
+    if not sv or not SAFE_PATH.match(path or ""):
+        res["summary"] = "حدد السيرفر ومجلد النسخ في إعدادات المهمة."
+    else:
+        r = ssh_run(sv, "find %s -maxdepth 3 -type f -printf '%%T@ %%s %%p\\n'" % path, timeout=60)
+        if not r["ok"] or not re.search(r"^\d", r["output"], re.M):
+            r = ssh_run(sv, "stat -c '%%Y %%s %%n' %s/* %s/*/*" % (path, path), timeout=60)
+        files = []
+        for line in r["output"].splitlines():
+            m = re.match(r"^(\d+)(?:\.\d+)?\s+(\d+)\s+(.+)$", line.strip())
+            if m:
+                files.append((int(m.group(1)), int(m.group(2)), m.group(3)))
+        if not files:
+            low = r["output"].lower()
+            res["summary"] = ("ما عندي صلاحية أقرأ المجلد %s" % path if "permission denied" in low
+                              else "ما لقيت أي نسخة في %s" % path if r["ok"] or "no such" in low
+                              else "ما قدرت أوصل لـ %s" % sv["name"])
+        else:
+            ts, size, f = max(files)
+            age = (time.time() - ts) / 3600
+            when = datetime.datetime.fromtimestamp(ts)
+            day = "اليوم" if when.date() == datetime.date.today() else \
+                "أمس" if when.date() == datetime.date.today() - datetime.timedelta(days=1) else when.strftime("%Y-%m-%d")
+            mb = size / 1024 / 1024
+            res.update(newest=ts, size=size, file=f[-120:])
+            psize = prev.get("size") or 0
+            if age > hours:
+                res["summary"] = "آخر نسخة قبل %d ساعة (%s %s) · ما انسوت نسخة جديدة" % (age, day, when.strftime("%H:%M"))
+            elif size == 0 or (psize and size < psize * 0.5):
+                res["summary"] = "النسخة الجديدة حجمها %.0fMB، أصغر بكثير من اللي قبلها (%.0fMB)" % (mb, psize / 1024 / 1024)
+            else:
+                res["ok"] = True
+                res["summary"] = "%s %s · %s · سليمة" % (day, when.strftime("%H:%M"), ("%.0fMB" % mb) if mb >= 1 else ("%dKB" % (size // 1024)))
+    save(last_path, res)
+    text = ("✓ " if res["ok"] else "⚠️ ") + "نسخة %s: %s" % (sv["name"] if sv else "", res["summary"])
+    _task_runs_add(uid, t, {"at": res["at"], "text": text, "sources": []})
+    _task_done(uid, t, text)
+    if not res["ok"] or not t.get("last_run"):
+        send_push(uid, t.get("title") or "النسخ الاحتياطي", text[:180], {"open": "task", "task": t["id"]})
+    return {"text": text}
+
+
+# ── ٧. اقرأها بعدين ──
+def readlater_add(uid, item):
+    path = _mem_file(uid, "readlater")
+    lst = load(path, [])
+    url = str(item.get("url", ""))[:500]
+    lst = [x for x in lst if not url or x.get("url") != url]
+    lst.append({"at": int(time.time()), "url": url, "title": _norm(item.get("title", ""))[:160],
+                "text": str(item.get("text", ""))[:12000]})
+    save(path, lst[-50:])
+    u = find_user_by_id(uid)
+    if not any(t.get("kind") == "readlater" for t in u.get("tasks", [])):
+        auto_set(uid, "readlater", True)
+    return len(lst[-50:])
+
+
+def page_text(url, limit=9000):
+    """نص صفحة ويب تقريبي (بدون HTML)."""
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 "
+                                                             "(KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+                                               "Accept-Language": "ar,en;q=0.8"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        html = r.read(3_000_000).decode("utf-8", "replace")
+    title = htmllib.unescape((re.search(r"(?is)<title[^>]*>(.*?)</title>", html) or [None, ""])[1]).strip()
+    body = re.sub(r"(?is)<(script|style|noscript|svg|nav|footer|header)[^>]*>.*?</\1>", " ", html)
+    body = re.sub(r"(?i)<br\s*/?>|</p>|</h\d>|</li>|</div>", "\n", body)
+    body = htmllib.unescape(re.sub(r"<[^>]+>", " ", body))
+    body = re.sub(r"[ \t\u00a0]+", " ", body)
+    body = re.sub(r"\s*\n\s*", "\n", body).strip()
+    return title[:160], ("" if len(body) < 200 else body[:limit])
+
+
+def readlater_text(url):
+    """للحاجات اللي انحفظت من الأندرويد بالرابط بس: الماك يقرأها بنفسه (تغريدة، والمقال اللي فيها، أو صفحة)."""
+    m = re.search(r"(?:x|twitter)\.com/.+/status(?:es)?/(\d+)", url)
+    if m:
+        req = urllib.request.Request("https://api.fxtwitter.com/status/" + m.group(1), headers={"User-Agent": "Mosaadi"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            tw = json.loads(r.read()).get("tweet") or {}
+        art = tw.get("article") or {}
+        blocks = ((art.get("content") or {}).get("blocks") or [])
+        text = "\n".join(b.get("text", "") for b in blocks if b.get("text")) or tw.get("text", "")
+        title = art.get("title") or "تغريدة من %s" % ((tw.get("author") or {}).get("name") or "X")
+        if (tw.get("quote") or {}).get("text"):
+            text += "\n\nمقتبس: " + tw["quote"]["text"]
+        links = [l for l in re.findall(r"https?://[^\s\"'<>)\]\\]+", json.dumps({k: v for k, v in tw.items() if k not in ("author", "media", "quote", "url", "article")}).replace("\\/", "/"))
+                 if not re.search(r"(x|twitter|twimg|fxtwitter|fixupx)\.com", l)]
+        if links and not art:
+            try:
+                _, more = page_text(links[0], 7000)
+                if more:
+                    text += "\n\nمحتوى الرابط اللي في التغريدة:\n" + more
+            except Exception:
+                pass
+        return title, text[:12000]
+    return page_text(url, 12000)
+
+
+def run_readlater(uid, t):
+    u = find_user_by_id(uid)
+    path = _mem_file(uid, "readlater")
+    lst = load(path, [])
+    if not lst:
+        _task_done(uid, t)
+        return {"text": ""}
+    model = pick_local_model(t.get("model") or u.get("last_model", ""))
+    out = []
+    for x in lst:
+        if not x.get("text") and x.get("url", "").startswith("http"):
+            try:
+                title, txt = readlater_text(x["url"])
+                x["text"] = txt
+                x["title"] = x.get("title") or title
+            except Exception:
+                pass
+        s = ""
+        if model and x.get("text"):
+            try:
+                s = ollama_once(model, "لخّص هذا في سطرين بالعامية السعودية، بدون مقدمات:\n\n" + x["text"][:9000],
+                                timeout=300, predict=300).strip()
+            except Exception:
+                s = ""
+        title = x.get("title") or x.get("url") or "رابط"
+        out.append("- **%s**: %s%s" % (title, _norm(s)[:400] or "ما قدرت ألخصه",
+                                       (" ([الرابط](%s))" % x["url"]) if x.get("url", "").startswith("http") else ""))
+    text = "**ملخص الليلة (%d)**\n" % len(lst) + "\n".join(out)
+    save(path, [])
+    _task_runs_add(uid, t, {"at": int(time.time()), "text": text,
+                            "sources": [{"title": x.get("title") or x["url"], "url": x["url"]} for x in lst if x.get("url", "").startswith("http")]})
+    _task_done(uid, t, text)
+    send_push(uid, "اقرأها بعدين", "ملخص الليلة جاهز (%d)" % len(lst), {"open": "task", "task": t["id"]})
+    return {"text": text}
+
+
+# ── ٥ و٦ و٨: الفواتير والشحنات والحجوزات من الإيميل ──
+EXTRACT_CUES = re.compile(r"(فاتور|سداد|اشتراك|تجديد|invoice|bill|receipt|payment|subscription|renew|"
+                          r"شحن|توصيل|طلبك|طلب رقم|shipped|shipping|delivery|deliver|tracking|order|"
+                          r"حجز|رحلة|تذكرة|موعد|booking|reservation|itinerary|e-?ticket|flight|check-?in|appointment|confirm)", re.I)
+
+EXTRACT_PROMPT = """من هذي الإيميلات طلّع الفواتير والشحنات والحجوزات المؤكدة بس. اليوم {today}.
+- bill: فاتورة أو تجديد اشتراك عليه دفع: vendor، amount (رقم)، currency، due (YYYY-MM-DD لو مذكور)
+- shipment: طلب أو شحنة: vendor (المتجر)، carrier (شركة الشحن)، tracking، status (كلمة أو كلمتين بالعامية: انشحنت / في الطريق / خرجت للتوصيل / وصلت / تأخرت)، eta (YYYY-MM-DD لو مذكور)
+- booking: حجز مؤكد: type (flight / hotel / restaurant / appointment / event)، title (قصير مثل «رحلة الرياض ← جدة» أو «فندق في جدة»)، start (YYYY-MM-DDTHH:MM بالتوقيت المحلي)، end، location (اسم المكان أو العنوان، وللرحلة مطار الإقلاع)، flight (رقم الرحلة مثل SV1020)، international (true لو رحلة دولية)
+تجاهل الإعلانات والعروض والإيميلات اللي مو فيها شي من هذي.
+
+الإيميلات:
+{emails}
+
+رد بـ JSON بس:
+{"items": [{"i": 1, "kind": "bill", "vendor": "...", "amount": 0, "currency": "SAR", "due": ""}]}"""
+
+
+def _key(*parts):
+    return hashlib.sha1("|".join(str(p).strip().lower() for p in parts).encode()).hexdigest()[:12]
+
+
+def _parse_local(v):
+    try:
+        return datetime.datetime.strptime(str(v)[:16], "%Y-%m-%dT%H:%M")
+    except ValueError:
+        try:
+            return datetime.datetime.strptime(str(v)[:10], "%Y-%m-%d")
+        except ValueError:
+            return None
+
+
+def email_extras(uid, t, emails, model):
+    """يرجع (أسطر للملخص، عناصر للتطبيق)."""
+    flags = {k: t.get(k, False) for k in EMAIL_FLAGS}
+    if not any(flags.values()) or not emails or not model:
+        return [], []
+    cand = [(i, e) for i, e in enumerate(emails) if EXTRACT_CUES.search(e["subject"] + " " + e["body"][:600])][:25]
+    if not cand:
+        return [], []
+    listing = "\n\n".join("%d. من: %s\nالعنوان: %s\n%s" % (n + 1, e["from"], e["subject"], e["body"][:900])
+                          for n, (_, e) in enumerate(cand))
+    try:
+        out = ask_json(model, EXTRACT_PROMPT.replace("{today}", datetime.date.today().isoformat())
+                       .replace("{emails}", listing[:26000]), timeout=900)
+    except Exception:
+        return [], []
+    lines, items = [], []
+    u = find_user_by_id(uid)
+    seen = set(u.get("auto_keys", []))
+    new_keys, new_tasks = [], []
+    ships_path, books_path = _mem_file(uid, "shipments"), _mem_file(uid, "bookings")
+    ships, books = load(ships_path, []), load(books_path, [])
+    today = datetime.date.today()
+    for x in out.get("items") or []:
+        if not isinstance(x, dict):
+            continue
+        kind = x.get("kind")
+        if kind == "bill" and flags["bills"]:
+            vendor = _norm(x.get("vendor", ""))[:60]
+            due = _parse_local(x.get("due", ""))
+            amount = x.get("amount") or ""
+            cur = {"SAR": "ريال", "ر.س": "ريال", "USD": "$"}.get(str(x.get("currency", "")).upper(), str(x.get("currency", "")))
+            label = "فاتورة %s%s" % (vendor, (" · %s %s" % (amount, cur)).rstrip() if amount else "")
+            sub = ("آخر موعد %s" % due.strftime("%Y-%m-%d")) if due else ""
+            k = _key("bill", vendor, amount, x.get("due", ""))
+            if due and due.date() >= today and k not in seen:
+                remind = max(datetime.datetime.combine(due.date() - datetime.timedelta(days=2), datetime.time(9, 0)),
+                             datetime.datetime.now() + datetime.timedelta(minutes=5))
+                new_tasks.append(clean_task({"kind": "reminder", "title": label[:80], "prompt": "%s · %s" % (label, sub),
+                                             "repeat": "once", "date": remind.strftime("%Y-%m-%d"),
+                                             "time": remind.strftime("%H:%M")}))
+                sub += " · بذكّرك %s" % remind.strftime("%m-%d")
+                new_keys.append(k)
+            lines.append("- 🧾 %s%s" % (label, (" · " + sub) if sub else ""))
+            items.append({"type": "bill", "title": label, "sub": sub,
+                          "date": due.strftime("%Y-%m-%dT09:00") if due else ""})
+        elif kind == "shipment" and flags["shipments"]:
+            vendor, carrier = _norm(x.get("vendor", ""))[:40], _norm(x.get("carrier", ""))[:30]
+            tracking = re.sub(r"\s", "", str(x.get("tracking", "")))[:40]
+            status = _norm(x.get("status", ""))[:40]
+            k = _key("ship", tracking or vendor)
+            old = next((s for s in ships if s["key"] == k), None)
+            if old is None:
+                old = {"key": k, "vendor": vendor, "carrier": carrier, "tracking": tracking, "status": "", "created": int(time.time())}
+                ships.append(old)
+            changed = status and status != old.get("status")
+            old.update(status=status or old.get("status", ""), updated=int(time.time()), eta=str(x.get("eta", ""))[:10],
+                       carrier=carrier or old.get("carrier", ""))
+            if "وصل" in status:
+                old["delivered"] = int(time.time())
+            title = "شحنة %s%s" % (vendor or "", (" · " + carrier) if carrier else "")
+            if changed:
+                lines.append("- 📦 %s: %s" % (title, status))
+            items.append({"type": "shipment", "title": title, "sub": old["status"] + ((" · " + old["eta"]) if old.get("eta") else "")})
+        elif kind == "booking" and flags["bookings"]:
+            start = _parse_local(x.get("start", ""))
+            if not start or start < datetime.datetime.now() - datetime.timedelta(hours=1):
+                continue
+            btype = x.get("type") if x.get("type") in ("flight", "hotel", "restaurant", "appointment", "event") else "event"
+            flight = re.sub(r"[^A-Z0-9]", "", str(x.get("flight", "")).upper())[:8]
+            k = _key("book", btype, flight or x.get("title", ""), start.strftime("%Y-%m-%dT%H:%M"))
+            title = _norm(x.get("title", ""))[:80] or {"flight": "رحلة", "hotel": "فندق"}.get(btype, "موعد")
+            if flight and flight not in title:
+                title = "%s %s" % (flight, title)
+            if not any(b["key"] == k for b in books):
+                b = {"id": secrets.token_hex(4), "key": k, "type": btype, "title": title,
+                     "start": start.strftime("%Y-%m-%dT%H:%M"), "end": str(x.get("end", ""))[:16],
+                     "location": _norm(x.get("location", ""))[:160], "flight": flight,
+                     "international": bool(x.get("international")), "created": int(time.time())}
+                if btype == "flight" and flight and load(CONFIG, {}).get("aeroapi_key") and \
+                        not any(tk.get("kind") == "flight" and tk.get("flight") == flight and tk.get("date") == start.strftime("%Y-%m-%d")
+                                for tk in u.get("tasks", [])):
+                    ft = clean_task({"kind": "flight", "flight": flight, "date": start.strftime("%Y-%m-%d")})
+                    new_tasks.append(ft)
+                    b["flight_task"] = ft["id"]
+                books.append(b)
+                lines.append("- %s حجز جديد: %s · %s" % ("✈️" if btype == "flight" else "📅", title, start.strftime("%m-%d %H:%M")))
+            items.append({"type": "booking", "title": title, "sub": start.strftime("%Y-%m-%d %H:%M"),
+                          "date": start.strftime("%Y-%m-%dT%H:%M"), "location": _norm(x.get("location", ""))[:160]})
+    now = time.time()
+    ships = [s for s in ships if not (s.get("delivered") and now - s["delivered"] > 3 * 86400) and now - s.get("updated", now) < 30 * 86400]
+    save(ships_path, ships[-40:])
+    save(books_path, books[-40:])
+    if new_keys or new_tasks:
+        def put(x):
+            x["auto_keys"] = (x.get("auto_keys", []) + new_keys)[-300:]
+            ts = x.setdefault("tasks", [])
+            for nt in new_tasks:
+                if len(ts) < TASKS_MAX:
+                    ts.insert(0, nt)
+        update_user(uid, put)
+    return lines, items
+
+
+# ── الحجوزات: تذكير الليلة اللي قبل، ووقت الطلعة (من البيت، مع الزحمة لو فيه مفتاح Google) ──
+LEAVE_BUFFER = {"restaurant": 10, "appointment": 15, "event": 20}
+
+
+def booking_start(uid, b):
+    """وقت البداية (للرحلة: من متابعة FlightAware لو موجودة، عشان التأخير)."""
+    if b.get("flight_task"):
+        u = find_user_by_id(uid)
+        ft = next((x for x in (u or {}).get("tasks", []) if x["id"] == b["flight_task"]), None)
+        st = (ft or {}).get("flight_state") or {}
+        if st.get("cancelled"):
+            return -1
+        for k in ("est_out", "sched_out"):
+            if st.get(k):
+                ts = iso_ts(st[k])
+                if ts:
+                    return ts
+    d = _parse_local(b.get("start", ""))
+    return d.timestamp() if d else 0
+
+
+def booking_buffer(b):
+    if b.get("type") == "flight":
+        return 180 if b.get("international") else 120
+    return LEAVE_BUFFER.get(b.get("type"), 15)
+
+
+def booking_dest(uid, b):
+    if b.get("location"):
+        return b["location"]
+    if b.get("flight_task"):
+        u = find_user_by_id(uid)
+        ft = next((x for x in (u or {}).get("tasks", []) if x["id"] == b["flight_task"]), None)
+        o = ((ft or {}).get("flight_state") or {}).get("origin") or {}
+        if o.get("code") or o.get("city"):
+            return "%s airport %s" % (o.get("city", ""), o.get("code", ""))
+    return ""
+
+
+GEO_CACHE = {}
+
+
+def geocode(addr):
+    if addr in GEO_CACHE:
+        return GEO_CACHE[addr]
+    key = load(CONFIG, {}).get("google_maps_key")
+    res = None
+    try:
+        if key:
+            j = _get_json("https://maps.googleapis.com/maps/api/geocode/json?" + urllib.parse.urlencode(
+                {"address": addr, "key": key, "region": "sa", "language": "ar"}), timeout=10)
+            loc = ((j.get("results") or [{}])[0].get("geometry") or {}).get("location")
+            if loc:
+                res = (loc["lat"], loc["lng"])
+        if not res:
+            r = urllib.request.urlopen(urllib.request.Request(
+                "https://nominatim.openstreetmap.org/search?" + urllib.parse.urlencode({"q": addr, "format": "json", "limit": 1}),
+                headers={"User-Agent": STUDIES_UA}), timeout=10)
+            j = json.loads(r.read())
+            if j:
+                res = (float(j[0]["lat"]), float(j[0]["lon"]))
+    except Exception:
+        res = None
+    GEO_CACHE[addr] = res
+    return res
+
+
+def eta_minutes(origin, dest):
+    """دقايق السواقة من (lat, lng) للعنوان. يرجع (دقايق، المصدر) أو (None, سبب)."""
+    key = load(CONFIG, {}).get("google_maps_key")
+    if key:
+        try:
+            body = json.dumps({"origin": {"location": {"latLng": {"latitude": origin[0], "longitude": origin[1]}}},
+                               "destination": {"address": dest}, "travelMode": "DRIVE",
+                               "routingPreference": "TRAFFIC_AWARE", "languageCode": "ar"}).encode()
+            r = urllib.request.urlopen(urllib.request.Request(
+                "https://routes.googleapis.com/directions/v2:computeRoutes", data=body,
+                headers={"Content-Type": "application/json", "X-Goog-Api-Key": key,
+                         "X-Goog-FieldMask": "routes.duration,routes.distanceMeters"}), timeout=15)
+            routes = json.loads(r.read()).get("routes") or []
+            if routes:
+                return int(round(int(str(routes[0]["duration"]).rstrip("s")) / 60)), "google"
+        except Exception as e:
+            sys.stderr.write("google routes: %s\n" % e)
+    d = geocode(dest)
+    if not d:
+        return None, "ما لقيت المكان على الخريطة"
+    la1, lo1, la2, lo2 = map(math.radians, (origin[0], origin[1], d[0], d[1]))
+    km = 6371 * 2 * math.asin(math.sqrt(math.sin((la2 - la1) / 2) ** 2 + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2))
+    return int(round(km * 1.35 / 50 * 60 + 10)), "approx"
+
+
+def maps_url(dest):
+    return "https://www.google.com/maps/dir/?api=1&" + urllib.parse.urlencode({"destination": dest, "travelmode": "driving"})
+
+
+def booking_public(uid, b):
+    st = booking_start(uid, b)
+    return dict({k: v for k, v in b.items() if k not in ("key",)},
+                start_ts=int(st) if st > 0 else 0, cancelled=st == -1, buffer=booking_buffer(b),
+                map_url=maps_url(booking_dest(uid, b)) if booking_dest(uid, b) else "")
+
+
+def booking_tick(uid, u):
+    path = _mem_file(uid, "bookings")
+    books = load(path, [])
+    if not books:
+        return
+    now = time.time()
+    changed = False
+    home = u.get("home")
+    for b in books:
+        st = booking_start(uid, b)
+        if st == -1 or (st and now > st + 3600):
+            if not b.get("done"):
+                b["done"] = int(now)
+                changed = True
+            continue
+        if not st:
+            continue
+        when = datetime.datetime.fromtimestamp(st)
+        # الليلة اللي قبل · 9 المسا
+        eve = datetime.datetime.combine(when.date() - datetime.timedelta(days=1), datetime.time(21, 0)).timestamp()
+        if not b.get("eve") and now >= eve and st - now > 3 * 3600:
+            b["eve"] = int(now)
+            changed = True
+            day = "بكرة" if when.date() == datetime.date.today() + datetime.timedelta(days=1) else when.strftime("%m-%d")
+            extra = ""
+            if b.get("type") == "flight" and b.get("flight_task"):
+                ft = next((x for x in u.get("tasks", []) if x["id"] == b["flight_task"]), None)
+                fs = (ft or {}).get("flight_state") or {}
+                if fs.get("term_out"):
+                    extra += " · صالة %s" % fs["term_out"]
+                extra += (" · البوابة %s" % fs["gate_out"]) if fs.get("gate_out") else " · البوابة للحين ما تحددت"
+            send_push(uid, b["title"], "%s %s%s%s" % (day, when.strftime("%H:%M"), (" · " + b["location"]) if b.get("location") and b.get("type") != "flight" else "", extra),
+                      {"open": "bookings"})
+        if b.get("type") == "hotel" or b.get("leave"):
+            continue
+        buf = booking_buffer(b)
+        arrive = st - buf * 60
+        if now < arrive - 4 * 3600 or now < b.get("next_eta", 0):
+            continue
+        dest = booking_dest(uid, b)
+        mins, src = (None, "")
+        if home and dest:
+            mins, src = eta_minutes((home["lat"], home["lng"]), dest)
+        if mins is None:
+            mins, src = 45, "guess"
+        b["eta"] = {"minutes": mins, "source": src, "at": int(now)}
+        leave = arrive - mins * 60 - 5 * 60
+        b["leave_at"] = int(leave)
+        b["next_eta"] = int(now + (900 if leave - now > 3600 else 300))
+        changed = True
+        if now >= leave - 60:
+            b["leave"] = int(now)
+            how = {"google": "مع الزحمة", "approx": "تقريباً", "guess": "تقدير (حدد موقع البيت عشان أحسبه)"}.get(src, "")
+            send_push(uid, "اطلع الحين عشان ما تتأخر",
+                      "%s · الطريق %d دقيقة %s · لازم توصل قبل %s بـ %d دقيقة" % (b["title"], mins, how, when.strftime("%H:%M"), buf),
+                      {"open": "bookings", "booking": b["id"]})
+    if changed:
+        books = [b for b in books if not (b.get("done") and now - b["done"] > 2 * 86400)]
+        save(path, books)
+
+
+def booking_worker():
+    while True:
+        time.sleep(60)
+        for u in load(USERS, {"users": []})["users"]:
+            try:
+                booking_tick(u["id"], u)
+            except Exception as e:
+                sys.stderr.write("bookings: %s\n" % e)
+
+
+# ── شاشة الأتمتة في التطبيق ──
+def auto_set(uid, key, enabled, req=None):
+    req = req or {}
+    d = next((x for x in AUTO_DEFS if x[0] == key), None)
+    if not d:
+        return False
+
+    def put(x):
+        ts = x.setdefault("tasks", [])
+        if key in EMAIL_FLAGS:
+            et = next((t for t in ts if t.get("kind") == "email"), None)
+            if et is None:
+                if not enabled or len(ts) >= TASKS_MAX:
+                    return
+                et = clean_task({"kind": "email", "repeat": "daily", "time": "09:00"})
+                ts.insert(0, et)
+            et[key] = bool(enabled)
+            if enabled and not et.get("enabled"):
+                et["enabled"] = True
+                et["next_run"] = int(task_next_run(et))
+            return
+        t = next((t for t in ts if t.get("kind") == key), None)
+        raw = dict(d[3], kind=key, title=d[1], enabled=bool(enabled))
+        for k in ("time", "days", "repeat", "backup_server", "backup_path", "backup_hours"):
+            if k in req:
+                raw[k] = req[k]
+        if t is None:
+            if len(ts) >= TASKS_MAX:
+                return
+            ts.insert(0, clean_task(raw))
+        else:
+            raw = {k: v for k, v in raw.items() if k in ("enabled", "kind") or k in req}
+            ts[ts.index(t)] = clean_task(raw, t)
+    update_user(uid, put)
+    return True
+
+
+def auto_listing(u):
+    owner = u.get("role") == "owner"
+    ts = u.get("tasks", [])
+    et = next((t for t in ts if t.get("kind") == "email"), None)
+    items = []
+    for key, title, owner_only, defaults in AUTO_DEFS:
+        if owner_only and not owner:
+            continue
+        if key in EMAIL_FLAGS:
+            on = bool(et and et.get("enabled") and et.get(key))
+            items.append({"key": key, "title": title, "enabled": on, "task": et["id"] if et else "",
+                          "schedule": ("مع ملخص الإيميل · " + et.get("schedule", "")) if et else "مع ملخص الإيميل"})
+            continue
+        t = next((t for t in ts if t.get("kind") == key), None)
+        sched = "على طول · قراءة بس" if key == "watch" else (t or {}).get("schedule") or describe_schedule(dict(defaults or {}))
+        if key == "backup" and t:
+            sv = next((s for s in load(CONFIG, {}).get("servers", []) if s["id"] == t.get("backup_server")), None)
+            sched += " · " + (sv["name"] if sv else "حدد السيرفر")
+        if key == "readlater":
+            sched += " · %d محفوظة" % len(load(_mem_file(u["id"], "readlater"), []))
+        items.append({"key": key, "title": title, "enabled": bool(t and t.get("enabled")), "task": t["id"] if t else "",
+                      "schedule": sched})
+    books = [booking_public(u["id"], b) for b in load(_mem_file(u["id"], "bookings"), []) if not b.get("done")]
+    books.sort(key=lambda b: b.get("start_ts") or 0)
+    ships = [s for s in load(_mem_file(u["id"], "shipments"), [])]
+    cfg = load(CONFIG, {})
+    return {"items": items, "bookings": books, "shipments": ships, "home": bool(u.get("home")),
+            "maps": bool(cfg.get("google_maps_key")),
+            "servers": [{"id": s["id"], "name": s["name"]} for s in cfg.get("servers", [])] if owner else []}
 
 
 def _run_task_safe(uid, t):
@@ -4106,6 +5250,7 @@ def shared_settings(u):
         out["wake_url"] = shared["wake_url"]
         out["wake_token"] = cfg["wake_token"]
     out["flights"] = bool(cfg.get("aeroapi_key"))   # متابعة الرحلات جاهزة؟
+    out["maps"] = bool(cfg.get("google_maps_key"))
     return out
 
 
@@ -4173,6 +5318,9 @@ def main():
         threading.Thread(target=embed_worker, daemon=True).start()
         threading.Thread(target=tidy_worker, daemon=True).start()
         threading.Thread(target=task_worker, daemon=True).start()
+        _load_pending()
+        threading.Thread(target=kuma_watcher, daemon=True).start()
+        threading.Thread(target=booking_worker, daemon=True).start()
         print("البوابة شغالة على %s:%d" % (host, port), flush=True)
         server.serve_forever()
 
