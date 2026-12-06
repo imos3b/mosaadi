@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.22.1"
+VERSION = "1.22.2"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -3597,29 +3597,42 @@ on run argv
     set d to (current date) - ((item 1 of argv) as integer)
     set maxN to (item 2 of argv) as integer
     set out to ""
-    set n to 0
-    tell application "Mail"
-        set msgs to (every message of inbox whose date received > d)
-        repeat with m in msgs
-            if n ≥ maxN then exit repeat
-            set n to n + 1
-            set acc to ""
-            try
-                set acc to name of account of mailbox of m
-            end try
-            set c to ""
-            try
-                set c to content of m
-            end try
-            if length of c > 2500 then set c to text 1 thru 2500 of c
-            set out to out & "@@MSG@@" & (message id of m) & "@@F@@" & (sender of m) & "@@F@@" & (subject of m) & "@@F@@" & ((date received of m) as «class isot» as string) & "@@F@@" & acc & "@@F@@" & (read status of m as string) & "@@F@@" & c
-        end repeat
-    end tell
+    -- Mail بطيء مع حسابات كثيرة: مهلة طويلة، وكل حساب لحاله (أسرع من الوارد الموحّد)
+    with timeout of 900 seconds
+        tell application "Mail"
+            repeat with acc in accounts
+                if enabled of acc then
+                    set accName to name of acc
+                    set mb to missing value
+                    repeat with nm in {"INBOX", "Inbox", "inbox"}
+                        try
+                            set mb to mailbox (nm as text) of acc
+                            exit repeat
+                        end try
+                    end repeat
+                    if mb is not missing value then
+                        set msgs to (messages of mb whose date received > d)
+                        set n to count of msgs
+                        if n > maxN then set n to maxN
+                        repeat with i from 1 to n
+                            set m to item i of msgs
+                            set c to ""
+                            try
+                                set c to content of m
+                            end try
+                            if length of c > 2500 then set c to text 1 thru 2500 of c
+                            set out to out & "@@MSG@@" & (message id of m) & "@@F@@" & (sender of m) & "@@F@@" & (subject of m) & "@@F@@" & ((date received of m) as «class isot» as string) & "@@F@@" & accName & "@@F@@" & (read status of m as string) & "@@F@@" & c
+                        end repeat
+                    end if
+                end if
+            end repeat
+        end tell
+    end timeout
     return out
 end run
 """
 EMAIL_CUES = re.compile(r"(إيميل|ايميل|الإيميل|الايميل|بريد|email|e-mail|mail|ردّ على|رد على|ارد على)", re.I)
-EMAIL_MAX = 150
+EMAIL_MAX = 60   # لكل حساب
 
 EMAIL_PROMPT = """صنّف إيميلات المستخدم الجديدة. اليوم {today}.
 - reply: يحتاج رد أو تصرّف من المستخدم نفسه (شخص يسأله أو يطلب منه شي، موعد يحتاج تأكيد، طلب اعتماد). مو الإعلانات ولا الإشعارات الآلية.
@@ -3642,7 +3655,7 @@ def mail_fetch(since_sec):
     """الإيميلات الجديدة من صندوق الوارد الموحّد في تطبيق Mail (قراءة بس)."""
     try:
         r = subprocess.run(["osascript", "-e", MAIL_SCRIPT, str(int(since_sec)), str(EMAIL_MAX)],
-                           capture_output=True, text=True, timeout=300)
+                           capture_output=True, text=True, timeout=960)
     except FileNotFoundError:
         raise MailError("قراءة الإيميل تشتغل على الماك بس.")
     except subprocess.TimeoutExpired:
@@ -3652,6 +3665,8 @@ def mail_fetch(since_sec):
         if "-1743" in err or "Not authorized" in err:
             raise MailError("البوابة تحتاج إذن تتحكم في Mail: على الماك ميني افتح إعدادات النظام ← الخصوصية والأمان ← "
                             "الأتمتة (Automation)، وفعّل Mail تحت python3.")
+        if "-1712" in err:
+            raise MailError("تطبيق Mail طوّل مرة في الرد. افتحه على الماك ميني وخلّه يخلص مزامنة الحسابات، وبعدين جرّب مرة ثانية.")
         if "-600" in err or "isn’t running" in err or "not running" in err:
             raise MailError("تطبيق Mail مو شغّال على الماك ميني.")
         raise MailError("ما قدرت أقرأ من Mail: %s" % err[:160])
