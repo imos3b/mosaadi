@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.22.2"
+VERSION = "1.23.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -3651,8 +3651,133 @@ class MailError(Exception):
     pass
 
 
+def mail_db_path():
+    import glob
+    c = sorted(glob.glob(os.path.expanduser("~/Library/Mail/V*/MailData/Envelope Index")),
+               key=lambda p: int(re.search(r"/V(\d+)/", p).group(1)) if re.search(r"/V(\d+)/", p) else 0)
+    return c[-1] if c else None
+
+
+def mail_accounts():
+    """معرّف الحساب ← اسمه/إيميله (من قاعدة حسابات النظام)."""
+    import sqlite3
+    out = {}
+    for p in (os.path.expanduser("~/Library/Accounts/Accounts4.sqlite"),):
+        try:
+            con = sqlite3.connect("file:%s?mode=ro" % p, uri=True, timeout=5)
+            for ident, desc, user in con.execute("SELECT ZIDENTIFIER, ZACCOUNTDESCRIPTION, ZUSERNAME FROM ZACCOUNT"):
+                if ident:
+                    out[ident.upper()] = " ".join(x for x in (desc, user) if x)
+            con.close()
+        except Exception:
+            pass
+    return out
+
+
+def emlx_bodies(root, mailbox_urls, rowids):
+    """نص الإيميلات من ملفات emlx (لما الملخص المحفوظ ناقص)."""
+    import email
+    from email import policy
+    want, found = set(rowids), {}
+    dirs = set()
+    for url in mailbox_urls:
+        m = re.match(r"^[a-z]+://([^/]+)/(.+)$", url or "")
+        if not m:
+            continue
+        acc = urllib.parse.unquote(m.group(1))
+        box = urllib.parse.unquote(m.group(2)).replace("/", ".mbox/") + ".mbox"
+        dirs.add(os.path.join(root, acc, box))
+    for d in dirs:
+        for dp, _, files in os.walk(d):
+            for f in files:
+                if not f.endswith(".emlx"):
+                    continue
+                rid = f.split(".")[0]
+                if not rid.isdigit() or int(rid) not in want:
+                    continue
+                try:
+                    with open(os.path.join(dp, f), "rb") as fh:
+                        n = int(fh.readline().strip() or 0)
+                        msg = email.message_from_bytes(fh.read(n) if n else fh.read(), policy=policy.default)
+                    part = msg.get_body(preferencelist=("plain", "html"))
+                    txt = part.get_content() if part else ""
+                    if part is not None and part.get_content_type() == "text/html":
+                        txt = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", txt)
+                        txt = htmllib.unescape(re.sub(r"<[^>]+>", " ", txt))
+                    found[int(rid)] = re.sub(r"[ \t]+", " ", txt).strip()[:2500]
+                except Exception:
+                    pass
+                want.discard(int(rid))
+                if not want:
+                    return found
+    return found
+
+
+def mail_fetch_db(since_sec):
+    """يقرأ قاعدة بيانات Mail مباشرة (سريع، قراءة بس). يحتاج «الوصول الكامل للقرص» لبايثون البوابة."""
+    import sqlite3
+    import tempfile
+    src = mail_db_path()
+    if not src:
+        return None
+    tmp = tempfile.mkdtemp(prefix="mail-", dir=HOME)
+    try:
+        try:
+            for ext in ("", "-wal", "-shm"):
+                if os.path.exists(src + ext):
+                    shutil.copy2(src + ext, os.path.join(tmp, "idx" + ext))
+        except PermissionError:
+            raise MailError("البوابة تحتاج «الوصول الكامل للقرص» عشان تقرأ الإيميل بسرعة: على الماك ميني افتح إعدادات النظام ← "
+                            "الخصوصية والأمان ← الوصول الكامل للقرص، اضغط + وأضف هذا الملف (Cmd+Shift+G والصق المسار):\n%s\n"
+                            "وبعدين أعد تشغيل البوابة." % os.path.realpath(sys.executable))
+        con = sqlite3.connect(os.path.join(tmp, "idx"), timeout=10)
+        cols = {r[1] for r in con.execute("PRAGMA table_info(messages)")}
+        has_summary = "summary" in cols
+        has_global = "global_message_id" in cols
+        q = ("SELECT m.ROWID, a.address, a.comment, %s s.subject, m.date_received, mb.url, m.read, %s, %s "
+             "FROM messages m LEFT JOIN addresses a ON a.ROWID = m.sender LEFT JOIN subjects s ON s.ROWID = m.subject "
+             "JOIN mailboxes mb ON mb.ROWID = m.mailbox %s %s "
+             "WHERE m.date_received > ? AND m.deleted = 0 AND (mb.url LIKE '%%/INBOX' OR mb.url LIKE '%%/Inbox') "
+             "ORDER BY m.date_received DESC LIMIT 300") % (
+            "m.subject_prefix," if "subject_prefix" in cols else "'',",
+            "su.summary" if has_summary else "''",
+            "g.message_id_header" if has_global else "''",
+            "LEFT JOIN summaries su ON su.ROWID = m.summary" if has_summary else "",
+            "LEFT JOIN message_global_data g ON g.ROWID = m.global_message_id" if has_global else "")
+        rows = con.execute(q, (int(time.time() - since_sec),)).fetchall()
+        con.close()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    accounts = mail_accounts()
+    root = os.path.dirname(os.path.dirname(src))
+    need = [r for r in rows if not (r[8] or "").strip()]
+    bodies = emlx_bodies(root, {r[6] for r in need}, [r[0] for r in need]) if need else {}
+    out, per = [], {}
+    for rid, addr, name, prefix, subj, at, url, read, summ, mid in rows:
+        acc_id = urllib.parse.unquote((re.match(r"^[a-z]+://([^/]+)/", url or "") or [None, ""])[1]).upper()
+        acc = accounts.get(acc_id, "") or acc_id
+        per[acc] = per.get(acc, 0) + 1
+        if per[acc] > EMAIL_MAX:
+            continue
+        sender = ("%s <%s>" % (name, addr)) if name else (addr or "")
+        body = (summ or "").strip() or bodies.get(rid, "")
+        out.append({"id": (mid or str(rid))[:200], "from": sender, "name": (name or addr or "").strip('" '),
+                    "subject": ((prefix or "") + (subj or "")).strip()[:200],
+                    "at": datetime.datetime.fromtimestamp(at or 0).isoformat(timespec="seconds"),
+                    "account": acc, "read": bool(read), "body": re.sub(r"\n{3,}", "\n\n", body)[:2500]})
+    return out
+
+
 def mail_fetch(since_sec):
-    """الإيميلات الجديدة من صندوق الوارد الموحّد في تطبيق Mail (قراءة بس)."""
+    """الإيميلات الجديدة من صندوق الوارد (قراءة بس): من قاعدة Mail مباشرة، ولو ما توفرت فمن AppleScript."""
+    try:
+        r = mail_fetch_db(since_sec)
+        if r is not None:
+            return r
+    except MailError:
+        raise
+    except Exception as e:
+        print("mail db: %s" % e, file=sys.stderr, flush=True)
     try:
         r = subprocess.run(["osascript", "-e", MAIL_SCRIPT, str(int(since_sec)), str(EMAIL_MAX)],
                            capture_output=True, text=True, timeout=960)
