@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.25.1"
+VERSION = "1.27.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -780,6 +780,16 @@ class Gateway(BaseHTTPRequestHandler):
         if method == "POST":
             req = json.loads(self.body() or b"{}")
             key = str(req.get("key", ""))
+            if req.get("text"):
+                # تأكيد حجز (أو شحنة) ملصوق من التطبيق: نطلّع الحجز ونضيفه
+                model = pick_local_model(u.get("last_model", ""))
+                if not model:
+                    return self.error(503, "ما فيه موديل محلي شغّال.")
+                _, _, news = email_extras(u["id"], {"bookings": True, "shipments": True, "bills": True},
+                                          [{"from": "", "subject": "", "body": str(req["text"])[:6000]}], model, force=True)
+                out = auto_listing(find_user_by_id(u["id"]))
+                out["added"] = news
+                return self.reply(200, out)
             d = next((x for x in AUTO_DEFS if x[0] == key), None)
             if not d:
                 return self.error(400, "مو موجودة.")
@@ -2951,6 +2961,8 @@ def clean_task(raw, old=None):
             t["backup_hours"] = min(max(int(raw["backup_hours"]), 1), 24 * 14)
         except (TypeError, ValueError):
             pass
+    if isinstance(raw.get("backups"), list):
+        t["backups"] = [b for b in (clean_backup(x) for x in raw["backups"][:10]) if b]
     t.setdefault("id", secrets.token_hex(4))
     t.setdefault("kind", "ai")
     t.setdefault("repeat", "daily")
@@ -2975,8 +2987,12 @@ def clean_task(raw, old=None):
     if t["kind"] == "watch":
         t["repeat"] = "daily"
     if t["kind"] == "backup":
-        t.setdefault("backup_path", "/opt/bitwarden/bwdata/mssql/backups")
-        t.setdefault("backup_hours", 26)
+        # من سيرفر واحد (1.25) لقائمة سيرفرات
+        if "backups" not in t:
+            one = clean_backup({"server": t.get("backup_server"), "path": t.get("backup_path"), "hours": t.get("backup_hours", 26)})
+            t["backups"] = [one] if one and one["server"] else []
+        for k in ("backup_server", "backup_path", "backup_hours"):
+            t.pop(k, None)
     t["next_run"] = int(task_next_run(t)) if t["enabled"] else 0
     if t["kind"] == "flight" and t["enabled"] and not t.get("last_run"):
         t["next_run"] = int(time.time())   # أول فحص على طول
@@ -4048,7 +4064,7 @@ def run_email(uid, t):
     extra_lines, extra_items = ([], [])
     if emails:
         try:
-            extra_lines, extra_items = email_extras(uid, t, emails, model)
+            extra_lines, extra_items, _ = email_extras(uid, t, emails, model)
         except Exception as e:
             sys.stderr.write("email extras: %s\n" % e)
 
@@ -4460,14 +4476,12 @@ def diagnose_test(uid, t):
 
 
 # ── ٢. فحص التحديثات (Docker وApt) ──
-def registry_digest(image):
-    """بصمة آخر نسخة من الصورة في الـ registry (بدون تنزيل)."""
-    if "@" in image:
-        return None
-    name, tag = image, "latest"
-    last = image.rsplit("/", 1)[-1]
+def registry_ref(image):
+    """صورة Docker ← (registry، repo، tag)."""
+    name, tag = image.split("@")[0], "latest"
+    last = name.rsplit("/", 1)[-1]
     if ":" in last:
-        name, tag = image.rsplit(":", 1)
+        name, tag = name.rsplit(":", 1)
     parts = name.split("/")
     if len(parts) > 1 and ("." in parts[0] or ":" in parts[0] or parts[0] == "localhost"):
         reg, repo = parts[0], "/".join(parts[1:])
@@ -4475,33 +4489,83 @@ def registry_digest(image):
         reg, repo = "registry-1.docker.io", name if "/" in name else "library/" + name
     if reg == "docker.io":
         reg = "registry-1.docker.io"
-    url = "https://%s/v2/%s/manifests/%s" % (reg, repo, tag)
-    accept = ", ".join(["application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json",
-                        "application/vnd.docker.distribution.manifest.v2+json", "application/vnd.oci.image.manifest.v1+json"])
+    return reg, repo, tag
 
-    def head(auth=None):
-        h = {"Accept": accept, "User-Agent": "Mosaadi"}
+
+_REG_TOKENS = {}
+
+
+def registry_call(reg, repo, url, method="GET", accept=None):
+    """طلب للـ registry مع توكن مجهول لو طلبه (Docker Hub وghcr وغيرها)."""
+    def go(auth=None):
+        h = {"User-Agent": "Mosaadi"}
+        if accept:
+            h["Accept"] = accept
         if auth:
             h["Authorization"] = auth
-        return urllib.request.urlopen(urllib.request.Request(url, headers=h, method="HEAD"), timeout=15)
+        return urllib.request.urlopen(urllib.request.Request(url, headers=h, method=method), timeout=20)
+    tok = _REG_TOKENS.get((reg, repo))
     try:
-        r = head()
+        return go(tok)
     except urllib.error.HTTPError as e:
         if e.code != 401:
-            return None
+            raise
         m = dict(re.findall(r'(\w+)="([^"]*)"', e.headers.get("WWW-Authenticate", "")))
         if not m.get("realm"):
-            return None
+            raise
         q = {k: m[k] for k in ("service", "scope") if m.get(k)}
         q.setdefault("scope", "repository:%s:pull" % repo)
-        tok = _get_json(m["realm"] + "?" + urllib.parse.urlencode(q), timeout=15)
-        try:
-            r = head("Bearer " + (tok.get("token") or tok.get("access_token") or ""))
-        except urllib.error.HTTPError:
-            return None
+        j = _get_json(m["realm"] + "?" + urllib.parse.urlencode(q), timeout=15)
+        tok = "Bearer " + (j.get("token") or j.get("access_token") or "")
+        _REG_TOKENS[(reg, repo)] = tok
+        return go(tok)
+
+
+def registry_digest(image):
+    """بصمة آخر نسخة من نفس الـ tag في الـ registry (بدون تنزيل)."""
+    if "@" in image:
+        return None
+    reg, repo, tag = registry_ref(image)
+    accept = ", ".join(["application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json",
+                        "application/vnd.docker.distribution.manifest.v2+json", "application/vnd.oci.image.manifest.v1+json"])
+    try:
+        r = registry_call(reg, repo, "https://%s/v2/%s/manifests/%s" % (reg, repo, tag), "HEAD", accept)
     except Exception:
         return None
     return r.headers.get("Docker-Content-Digest")
+
+
+VERSION_TAG = re.compile(r"^(v?)(\d+(?:\.\d+){1,3})$")
+
+
+def newer_tag(image):
+    """لو الصورة على رقم نسخة (مثل 2026.7.0): أعلى رقم أحدث منه بنفس الشكل، أو None."""
+    reg, repo, tag = registry_ref(image)
+    m = VERSION_TAG.match(tag)
+    if not m:
+        return None
+    prefix, cur = m.group(1), tuple(int(x) for x in m.group(2).split("."))
+    url = "https://%s/v2/%s/tags/list?n=1000" % (reg, repo)
+    tags = []
+    for _ in range(20):
+        try:
+            r = registry_call(reg, repo, url)
+        except Exception:
+            break
+        tags += json.loads(r.read()).get("tags") or []
+        nxt = re.search(r'<([^>]+)>;\s*rel="next"', r.headers.get("Link", ""))
+        if not nxt:
+            break
+        url = urllib.parse.urljoin("https://%s" % reg, nxt.group(1))
+    best = None
+    for tg in tags:
+        mm = VERSION_TAG.match(tg)
+        if not mm or mm.group(1) != prefix:
+            continue
+        v = tuple(int(x) for x in mm.group(2).split("."))
+        if len(v) == len(cur) and v > cur and (best is None or v > best[0]):
+            best = (v, tg)
+    return best[1] if best else None
 
 
 def run_updates(uid, t):
@@ -4509,11 +4573,12 @@ def run_updates(uid, t):
     lines, actions, found = [], [], 0
     for sv in servers:
         notes, items = [], []
-        r = ssh_run(sv, "docker ps --format '{{.Names}}|{{.Image}}|{{.Label \"com.docker.compose.project.working_dir\"}}'", timeout=40)
+        r = ssh_run(sv, "docker ps --format '{{.Names}}|{{.Image}}|{{.Label \"com.docker.compose.project.working_dir\"}}"
+                        "|{{.Label \"com.docker.compose.project.config_files\"}}'", timeout=40)
         out = r["output"] if r["ok"] else ""
         if not r["ok"] and "permission denied" in r["output"].lower():
             notes.append("ما عندي صلاحية Docker")
-        rows = [x.split("|") for x in out.splitlines() if x.count("|") == 2]
+        rows = [x.split("|") for x in out.splitlines() if x.count("|") == 3]
         images = sorted({x[1] for x in rows})
         local = {}
         if images:
@@ -4526,8 +4591,19 @@ def run_updates(uid, t):
                         local[tg] = {d.split("@", 1)[-1] for d in (json.loads(digs) or [])}
                 except Exception:
                     continue
-        stale_dirs, manual = {}, []
-        for name, image, wd in rows:
+        stale_dirs, manual, bumps, seen_img = {}, [], {}, {}
+        for name, image, wd, cfgs in rows:
+            # نسخة أحدث برقم جديد (مثل Bitwarden: 2026.7.0 ← 2026.11.1)
+            if image not in seen_img:
+                try:
+                    seen_img[image] = newer_tag(image)
+                except Exception:
+                    seen_img[image] = None
+            nt = seen_img[image]
+            if nt:
+                cfg = (cfgs.split(",")[0].strip() if cfgs else "") or (wd + "/docker-compose.yml" if wd else "")
+                bumps.setdefault((wd, cfg), {})[image] = nt
+                continue
             ref = image if (":" in image.rsplit("/", 1)[-1] or "@" in image) else image + ":latest"
             have = local.get(ref) or local.get(image)
             if not have:
@@ -4541,9 +4617,20 @@ def run_updates(uid, t):
                     manual.append(name)
         ap = ssh_run(sv, "apt list --upgradable 2>/dev/null", timeout=40)
         apt_n = sum(1 for x in ap["output"].splitlines() if "/" in x and "upgradable" in x) if ap["ok"] else 0
-        if items or apt_n:
+        bump_desc = []
+        for (wd, cfg), imgs in bumps.items():
+            vers = sorted({(image.rsplit(":", 1)[-1], nt) for image, nt in imgs.items()})
+            bump_desc.append("نسخة أحدث: " + "، ".join("%s ← %s" % (o, n) for o, n in vers))
+            if wd and SAFE_PATH.match(wd) and SAFE_PATH.match(cfg or ""):
+                sed = " ".join("-e 's#%s#%s#g'" % (re.escape(image).replace("#", ""), image.rsplit(":", 1)[0] + ":" + nt)
+                               for image, nt in imgs.items() if re.match(r"^[A-Za-z0-9._/:\-]+$", image + nt))
+                actions.append(pending_action(uid, sv, "sed -i.bak %s %s && cd %s && docker compose pull && docker compose up -d"
+                                              % (sed, cfg, wd),
+                                              "ترقية %s لـ %s (يعدّل ملف compose ويحتفظ بنسخة .bak)"
+                                              % (sv["name"], "، ".join(sorted({n for _, n in vers})))))
+        if items or apt_n or bump_desc:
             found += 1
-            desc = []
+            desc = list(bump_desc)
             if items:
                 desc.append("حاويات: " + "، ".join(items))
             if apt_n:
@@ -4667,52 +4754,90 @@ def run_disk(uid, t):
 
 
 # ── ٤. التأكد من النسخ الاحتياطي ──
+def clean_backup(x):
+    if not isinstance(x, dict):
+        return None
+    path = str(x.get("path") or "").strip().rstrip("/")
+    try:
+        hours = min(max(int(x.get("hours") or 26), 1), 24 * 31)
+    except (TypeError, ValueError):
+        hours = 26
+    return {"server": re.sub(r"[^0-9a-f]", "", str(x.get("server") or ""))[:16],
+            "path": path if SAFE_PATH.match(path) else "", "hours": hours}
+
+
+def check_backup(sv, path, hours, prev):
+    """آخر نسخة في المجلد: عمرها وحجمها. يرجع dict فيه ok وsummary."""
+    res = {"ok": False, "server": sv["name"], "path": path}
+    r = ssh_run(sv, "find %s -maxdepth 3 -type f -printf '%%T@ %%s %%p\\n'" % path, timeout=60)
+    if not r["ok"] or not re.search(r"^\d", r["output"], re.M):
+        r = ssh_run(sv, "stat -c '%%Y %%s %%n' %s/* %s/*/*" % (path, path), timeout=60)
+    files = []
+    for line in r["output"].splitlines():
+        m = re.match(r"^(\d+)(?:\.\d+)?\s+(\d+)\s+(.+)$", line.strip())
+        if m:
+            files.append((int(m.group(1)), int(m.group(2)), m.group(3)))
+    if not files:
+        low = r["output"].lower()
+        res["summary"] = ("ما عندي صلاحية أقرأ المجلد %s" % path if "permission denied" in low
+                          else "ما لقيت أي نسخة في %s" % path if r["ok"] or "no such" in low
+                          else "ما قدرت أوصل للسيرفر")
+        return res
+    ts, size, f = max(files)
+    age = (time.time() - ts) / 3600
+    when = datetime.datetime.fromtimestamp(ts)
+    day = "اليوم" if when.date() == datetime.date.today() else \
+        "أمس" if when.date() == datetime.date.today() - datetime.timedelta(days=1) else when.strftime("%Y-%m-%d")
+    mb = size / 1024 / 1024
+    res.update(newest=ts, size=size, file=f[-120:])
+    psize = (prev or {}).get("size") or 0
+    if age > hours:
+        res["summary"] = "آخر نسخة قبل %s (%s %s) · ما انسوت نسخة جديدة" % (
+            ("%d ساعة" % age) if age < 72 else ("%d أيام" % (age // 24)), day, when.strftime("%H:%M"))
+    elif size == 0 or (psize and size < psize * 0.5):
+        res["summary"] = "النسخة الجديدة حجمها %.0fMB، أصغر بكثير من اللي قبلها (%.0fMB)" % (mb, psize / 1024 / 1024)
+    else:
+        res["ok"] = True
+        res["summary"] = "%s %s · %s · سليمة" % (day, when.strftime("%H:%M"), ("%.0fMB" % mb) if mb >= 1 else ("%dKB" % (size // 1024)))
+    return res
+
+
 def run_backup(uid, t):
-    servers = load(CONFIG, {}).get("servers", [])
-    sv = next((x for x in servers if x["id"] == t.get("backup_server")), None)
-    path = t.get("backup_path", "")
-    hours = int(t.get("backup_hours") or 26)
+    servers = {x["id"]: x for x in load(CONFIG, {}).get("servers", [])}
+    lst = t.get("backups")
+    if lst is None and t.get("backup_server"):   # مهمة من 1.25 ما انعدّلت
+        lst = [clean_backup({"server": t["backup_server"], "path": t.get("backup_path"), "hours": t.get("backup_hours", 26)})]
+    targets = [b for b in (lst or []) if b and b.get("server") in servers and b.get("path")]
     last_path = _mem_file(uid, "backup-last")
     prev = load(last_path, {})
-    res = {"at": int(time.time()), "ok": False}
-    if not sv or not SAFE_PATH.match(path or ""):
-        res["summary"] = "حدد السيرفر ومجلد النسخ في إعدادات المهمة."
-    else:
-        r = ssh_run(sv, "find %s -maxdepth 3 -type f -printf '%%T@ %%s %%p\\n'" % path, timeout=60)
-        if not r["ok"] or not re.search(r"^\d", r["output"], re.M):
-            r = ssh_run(sv, "stat -c '%%Y %%s %%n' %s/* %s/*/*" % (path, path), timeout=60)
-        files = []
-        for line in r["output"].splitlines():
-            m = re.match(r"^(\d+)(?:\.\d+)?\s+(\d+)\s+(.+)$", line.strip())
-            if m:
-                files.append((int(m.group(1)), int(m.group(2)), m.group(3)))
-        if not files:
-            low = r["output"].lower()
-            res["summary"] = ("ما عندي صلاحية أقرأ المجلد %s" % path if "permission denied" in low
-                              else "ما لقيت أي نسخة في %s" % path if r["ok"] or "no such" in low
-                              else "ما قدرت أوصل لـ %s" % sv["name"])
-        else:
-            ts, size, f = max(files)
-            age = (time.time() - ts) / 3600
-            when = datetime.datetime.fromtimestamp(ts)
-            day = "اليوم" if when.date() == datetime.date.today() else \
-                "أمس" if when.date() == datetime.date.today() - datetime.timedelta(days=1) else when.strftime("%Y-%m-%d")
-            mb = size / 1024 / 1024
-            res.update(newest=ts, size=size, file=f[-120:])
-            psize = prev.get("size") or 0
-            if age > hours:
-                res["summary"] = "آخر نسخة قبل %d ساعة (%s %s) · ما انسوت نسخة جديدة" % (age, day, when.strftime("%H:%M"))
-            elif size == 0 or (psize and size < psize * 0.5):
-                res["summary"] = "النسخة الجديدة حجمها %.0fMB، أصغر بكثير من اللي قبلها (%.0fMB)" % (mb, psize / 1024 / 1024)
-            else:
-                res["ok"] = True
-                res["summary"] = "%s %s · %s · سليمة" % (day, when.strftime("%H:%M"), ("%.0fMB" % mb) if mb >= 1 else ("%dKB" % (size // 1024)))
-    save(last_path, res)
-    text = ("✓ " if res["ok"] else "⚠️ ") + "نسخة %s: %s" % (sv["name"] if sv else "", res["summary"])
-    _task_runs_add(uid, t, {"at": res["at"], "text": text, "sources": []})
+    prev_items = {"%s|%s" % (i.get("server"), i.get("path")): i for i in prev.get("items", [])}
+    now = int(time.time())
+    if not targets:
+        text = "⚠️ أضف سيرفر ومجلد النسخ من «عدّل»."
+        save(last_path, {"at": now, "ok": False, "summary": "مو مضبوط", "items": []})
+        _task_runs_add(uid, t, {"at": now, "text": text, "sources": []})
+        _task_done(uid, t, text)
+        return {"text": text}
+    results = []
+    for b in targets:
+        sv = servers[b["server"]]
+        r = check_backup(sv, b["path"], b["hours"], prev_items.get("%s|%s" % (sv["name"], b["path"])))
+        results.append(r)
+    ok = all(r["ok"] for r in results)
+    multi = len(results) > 1
+    lines = [("✓ " if r["ok"] else "⚠️ ") + r["server"] + (" (%s)" % r["path"] if multi and sum(x["server"] == r["server"] for x in results) > 1 else "")
+             + ": " + r["summary"] for r in results]
+    text = "\n".join(lines)
+    bad = [r for r in results if not r["ok"]]
+    summary = ("كلها سليمة (%d)" % len(results) if multi else results[0]["summary"]) if ok else \
+        "، ".join("%s: %s" % (r["server"], r["summary"]) for r in bad)
+    save(last_path, {"at": now, "ok": ok, "summary": summary, "items": results})
+    items = [{"type": "backup", "title": r["server"], "sub": r["summary"], "warn": not r["ok"]} for r in results]
+    _task_runs_add(uid, t, {"at": now, "text": text, "sources": [], "items": items})
     _task_done(uid, t, text)
-    if not res["ok"] or not t.get("last_run"):
-        send_push(uid, t.get("title") or "النسخ الاحتياطي", text[:180], {"open": "task", "task": t["id"]})
+    if bad or not t.get("last_run"):
+        send_push(uid, t.get("title") or "النسخ الاحتياطي",
+                  (("⚠️ " + summary) if bad else "✓ " + summary)[:180], {"open": "task", "task": t["id"]})
     return {"text": text}
 
 
@@ -4817,7 +4942,7 @@ EXTRACT_CUES = re.compile(r"(فاتور|سداد|اشتراك|تجديد|invoice
 EXTRACT_PROMPT = """من هذي الإيميلات طلّع الفواتير والشحنات والحجوزات المؤكدة بس. اليوم {today}.
 - bill: فاتورة أو تجديد اشتراك عليه دفع: vendor، amount (رقم)، currency، due (YYYY-MM-DD لو مذكور)
 - shipment: طلب أو شحنة: vendor (المتجر)، carrier (شركة الشحن)، tracking، status (كلمة أو كلمتين بالعامية: انشحنت / في الطريق / خرجت للتوصيل / وصلت / تأخرت)، eta (YYYY-MM-DD لو مذكور)
-- booking: حجز مؤكد: type (flight / hotel / restaurant / appointment / event)، title (قصير مثل «رحلة الرياض ← جدة» أو «فندق في جدة»)، start (YYYY-MM-DDTHH:MM بالتوقيت المحلي)، end، location (اسم المكان أو العنوان، وللرحلة مطار الإقلاع)، flight (رقم الرحلة مثل SV1020)، international (true لو رحلة دولية)
+- booking: حجز مؤكد: type (flight / train / hotel / restaurant / appointment / event / taxi / car)، title (قصير مثل «الرياض ← جدة» أو «فندق في جدة» أو «تاكسي من المطار»)، start (YYYY-MM-DDTHH:MM بالتوقيت المحلي؛ للفندق وقت الدخول)، end (للفندق وقت الخروج، وللسيارة وقت التسليم)، location (اسم المكان أو العنوان؛ للطيران والقطار محطة الانطلاق؛ للتاكسي مكان الركوب)، city (مدينة الحجز؛ للطيران والقطار مدينة الوصول)، flight (رقم الرحلة مثل SV1020)، international (true لو رحلة دولية)، ref (رقم الحجز)، details (قصير: المقعد، العربة، نوع الغرفة، عدد الأشخاص، شركة التاكسي)
 تجاهل الإعلانات والعروض والإيميلات اللي مو فيها شي من هذي.
 
 الإيميلات:
@@ -4841,22 +4966,22 @@ def _parse_local(v):
             return None
 
 
-def email_extras(uid, t, emails, model):
-    """يرجع (أسطر للملخص، عناصر للتطبيق)."""
+def email_extras(uid, t, emails, model, force=False):
+    """يرجع (أسطر للملخص، عناصر للتطبيق، الجديد بس: للتنبيه السريع)."""
     flags = {k: t.get(k, False) for k in EMAIL_FLAGS}
     if not any(flags.values()) or not emails or not model:
-        return [], []
-    cand = [(i, e) for i, e in enumerate(emails) if EXTRACT_CUES.search(e["subject"] + " " + e["body"][:600])][:25]
+        return [], [], []
+    cand = [(i, e) for i, e in enumerate(emails) if force or EXTRACT_CUES.search(e["subject"] + " " + e["body"][:600])][:25]
     if not cand:
-        return [], []
+        return [], [], []
     listing = "\n\n".join("%d. من: %s\nالعنوان: %s\n%s" % (n + 1, e["from"], e["subject"], e["body"][:900])
                           for n, (_, e) in enumerate(cand))
     try:
         out = ask_json(model, EXTRACT_PROMPT.replace("{today}", datetime.date.today().isoformat())
                        .replace("{emails}", listing[:26000]), timeout=900)
     except Exception:
-        return [], []
-    lines, items = [], []
+        return [], [], []
+    lines, items, news = [], [], []
     u = find_user_by_id(uid)
     seen = set(u.get("auto_keys", []))
     new_keys, new_tasks = [], []
@@ -4883,6 +5008,7 @@ def email_extras(uid, t, emails, model):
                                              "time": remind.strftime("%H:%M")}))
                 sub += " · بذكّرك %s" % remind.strftime("%m-%d")
                 new_keys.append(k)
+                news.append("🧾 %s · %s" % (label, sub))
             lines.append("- 🧾 %s%s" % (label, (" · " + sub) if sub else ""))
             items.append({"type": "bill", "title": label, "sub": sub,
                           "date": due.strftime("%Y-%m-%dT09:00") if due else ""})
@@ -4903,22 +5029,26 @@ def email_extras(uid, t, emails, model):
             title = "شحنة %s%s" % (vendor or "", (" · " + carrier) if carrier else "")
             if changed:
                 lines.append("- 📦 %s: %s" % (title, status))
+                news.append("📦 %s: %s" % (title, status))
             items.append({"type": "shipment", "title": title, "sub": old["status"] + ((" · " + old["eta"]) if old.get("eta") else "")})
         elif kind == "booking" and flags["bookings"]:
             start = _parse_local(x.get("start", ""))
             if not start or start < datetime.datetime.now() - datetime.timedelta(hours=1):
                 continue
-            btype = x.get("type") if x.get("type") in ("flight", "hotel", "restaurant", "appointment", "event") else "event"
+            btype = x.get("type") if x.get("type") in BOOKING_TYPES else "event"
             flight = re.sub(r"[^A-Z0-9]", "", str(x.get("flight", "")).upper())[:8]
             k = _key("book", btype, flight or x.get("title", ""), start.strftime("%Y-%m-%dT%H:%M"))
-            title = _norm(x.get("title", ""))[:80] or {"flight": "رحلة", "hotel": "فندق"}.get(btype, "موعد")
+            title = _norm(x.get("title", ""))[:80] or {"flight": "رحلة", "hotel": "فندق", "train": "قطار", "taxi": "تاكسي",
+                                                        "car": "سيارة"}.get(btype, "موعد")
             if flight and flight not in title:
                 title = "%s %s" % (flight, title)
             if not any(b["key"] == k for b in books):
                 b = {"id": secrets.token_hex(4), "key": k, "type": btype, "title": title,
                      "start": start.strftime("%Y-%m-%dT%H:%M"), "end": str(x.get("end", ""))[:16],
                      "location": _norm(x.get("location", ""))[:160], "flight": flight,
-                     "international": bool(x.get("international")), "created": int(time.time())}
+                     "international": bool(x.get("international")), "created": int(time.time()),
+                     "city": _norm(x.get("city", ""))[:40], "ref": _norm(str(x.get("ref", "")))[:30],
+                     "details": _norm(x.get("details", ""))[:80]}
                 if btype == "flight" and flight and load(CONFIG, {}).get("aeroapi_key") and \
                         not any(tk.get("kind") == "flight" and tk.get("flight") == flight and tk.get("date") == start.strftime("%Y-%m-%d")
                                 for tk in u.get("tasks", [])):
@@ -4927,6 +5057,7 @@ def email_extras(uid, t, emails, model):
                     b["flight_task"] = ft["id"]
                 books.append(b)
                 lines.append("- %s حجز جديد: %s · %s" % ("✈️" if btype == "flight" else "📅", title, start.strftime("%m-%d %H:%M")))
+                news.append("%s حجز جديد: %s · %s" % (BOOKING_EMOJI.get(btype, "📅"), title, start.strftime("%m-%d %H:%M")))
             items.append({"type": "booking", "title": title, "sub": start.strftime("%Y-%m-%d %H:%M"),
                           "date": start.strftime("%Y-%m-%dT%H:%M"), "location": _norm(x.get("location", ""))[:160]})
     now = time.time()
@@ -4941,11 +5072,13 @@ def email_extras(uid, t, emails, model):
                 if len(ts) < TASKS_MAX:
                     ts.insert(0, nt)
         update_user(uid, put)
-    return lines, items
+    return lines, items, news
 
 
 # ── الحجوزات: تذكير الليلة اللي قبل، ووقت الطلعة (من البيت، مع الزحمة لو فيه مفتاح Google) ──
-LEAVE_BUFFER = {"restaurant": 10, "appointment": 15, "event": 20}
+LEAVE_BUFFER = {"restaurant": 10, "appointment": 15, "event": 20, "train": 30, "car": 15, "taxi": 0}
+BOOKING_TYPES = ("flight", "train", "hotel", "restaurant", "appointment", "event", "taxi", "car")
+BOOKING_EMOJI = {"flight": "✈️", "train": "🚆", "hotel": "🏨", "restaurant": "🍽️", "taxi": "🚕", "car": "🚗"}
 
 
 def booking_start(uid, b):
@@ -5067,7 +5200,7 @@ def booking_tick(uid, u):
         when = datetime.datetime.fromtimestamp(st)
         # الليلة اللي قبل · 9 المسا
         eve = datetime.datetime.combine(when.date() - datetime.timedelta(days=1), datetime.time(21, 0)).timestamp()
-        if not b.get("eve") and now >= eve and st - now > 3 * 3600:
+        if not b.get("eve") and b.get("type") != "taxi" and now >= eve and st - now > 3 * 3600:
             b["eve"] = int(now)
             changed = True
             day = "بكرة" if when.date() == datetime.date.today() + datetime.timedelta(days=1) else when.strftime("%m-%d")
@@ -5080,7 +5213,13 @@ def booking_tick(uid, u):
                 extra += (" · البوابة %s" % fs["gate_out"]) if fs.get("gate_out") else " · البوابة للحين ما تحددت"
             send_push(uid, b["title"], "%s %s%s%s" % (day, when.strftime("%H:%M"), (" · " + b["location"]) if b.get("location") and b.get("type") != "flight" else "", extra),
                       {"open": "bookings"})
-        if b.get("type") == "hotel" or b.get("leave"):
+        if b.get("type") == "taxi" and not b.get("leave") and now >= st - 600:
+            b["leave"] = int(now)
+            changed = True
+            send_push(uid, b["title"], "التاكسي بعد %d دقايق%s" % (max(int((st - now) / 60), 0),
+                      (" · " + b["location"]) if b.get("location") else ""), {"open": "bookings", "booking": b["id"]})
+            continue
+        if b.get("type") in ("hotel", "taxi") or b.get("leave"):
             continue
         buf = booking_buffer(b)
         arrive = st - buf * 60
@@ -5118,6 +5257,146 @@ def booking_worker():
                 sys.stderr.write("bookings: %s\n" % e)
 
 
+# ── برنامج الرحلة: الحجوزات المتتالية (فيها طيران أو قطار أو فندق) تنجمع في رحلة وحدة يوم بيوم ──
+DAYS_FULL = ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"]
+MONTHS_AR = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"]
+
+
+def _day_label(d):
+    return "%s %d %s" % (DAYS_FULL[d.weekday()], d.day, MONTHS_AR[d.month - 1])
+
+
+def _hm(d):
+    h = d.hour % 12 or 12
+    return "%d:%02d %s" % (h, d.minute, "ص" if d.hour < 12 else "م")
+
+
+def build_trips(uid, books):
+    """يرجع (رحلات، حجوزات برا الرحلات)."""
+    rows = []
+    for b in books:
+        st = booking_start(uid, b)
+        if st <= 0:
+            continue
+        end = _parse_local(b.get("end", ""))
+        rows.append((st, max(st, end.timestamp()) if end else st, b))
+    rows.sort(key=lambda r: r[0])
+    groups, cur = [], []
+    for r in rows:
+        if cur and r[0] <= max(x[1] for x in cur) + 36 * 3600:
+            cur.append(r)
+        else:
+            if cur:
+                groups.append(cur)
+            cur = [r]
+    if cur:
+        groups.append(cur)
+    trips, single = [], []
+    for g in groups:
+        if not any(r[2].get("type") in ("flight", "train", "hotel") for r in g) or len(g) < 2:
+            single += [r[2] for r in g]
+            continue
+        cities = [r[2].get("city") for r in g if r[2].get("city") and r[2].get("type") in ("hotel", "flight", "train")]
+        home_city = next((r[2].get("city") for r in reversed(g) if r[2].get("type") == "flight"), None) if len(cities) > 1 else None
+        dest = next((c for c in cities if c != home_city), None) or (cities[0] if cities else "")
+        events = []
+        for st, en, b in g:
+            d = datetime.datetime.fromtimestamp(st)
+            sub = " · ".join(x for x in (b.get("details"), ("رقم الحجز " + b["ref"]) if b.get("ref") else "") if x)
+            if b.get("type") == "flight" and b.get("flight_task"):
+                u = find_user_by_id(uid)
+                ft = next((x for x in (u or {}).get("tasks", []) if x["id"] == b["flight_task"]), None)
+                fs = (ft or {}).get("flight_state") or {}
+                bits = []
+                if fs.get("cancelled"):
+                    bits.append("انلغت ❌")
+                elif (fs.get("delay") or 0) >= 15:
+                    bits.append("متأخرة %d دقيقة" % fs["delay"])
+                elif fs:
+                    bits.append("في وقتها")
+                if fs.get("term_out"):
+                    bits.append("صالة %s" % fs["term_out"])
+                if fs.get("gate_out"):
+                    bits.append("البوابة %s" % fs["gate_out"])
+                sub = " · ".join(bits + ([sub] if sub else []))
+            if b.get("leave_at") and b.get("type") not in ("hotel", "taxi"):
+                ld = datetime.datetime.fromtimestamp(b["leave_at"])
+                eta = b.get("eta") or {}
+                events.append({"at": ld.strftime("%Y-%m-%dT%H:%M"), "type": "leave", "leave": True,
+                               "title": "اطلع" + (" للمطار" if b.get("type") == "flight" else " للمحطة" if b.get("type") == "train" else ""),
+                               "sub": ("الطريق %d دقيقة%s" % (eta["minutes"], " مع الزحمة" if eta.get("source") == "google" else "")) if eta.get("minutes") else "",
+                               "location": booking_dest(uid, b)})
+            title = b["title"]
+            if b.get("type") == "hotel":
+                title = "الدخول · " + b["title"]
+            events.append({"at": d.strftime("%Y-%m-%dT%H:%M"), "type": b.get("type", "event"), "title": title, "sub": sub,
+                           "location": b.get("location", ""), "booking": b["id"]})
+            if b.get("type") in ("hotel", "car") and en > st:
+                e = datetime.datetime.fromtimestamp(en)
+                events.append({"at": e.strftime("%Y-%m-%dT%H:%M"), "type": "checkout",
+                               "title": ("الخروج · " if b.get("type") == "hotel" else "تسليم السيارة · ") + b["title"],
+                               "sub": "", "location": b.get("location", "")})
+        events.sort(key=lambda e: e["at"])
+        days, share = [], ["برنامج رحلة %s" % dest if dest else "برنامج الرحلة"]
+        for e in events:
+            d = datetime.datetime.strptime(e["at"], "%Y-%m-%dT%H:%M")
+            e["time"] = _hm(d)
+            label = _day_label(d)
+            if not days or days[-1]["label"] != label:
+                days.append({"date": d.strftime("%Y-%m-%d"), "label": label, "items": []})
+                share.append("\n" + label)
+            days[-1]["items"].append(e)
+            share.append("• %s  %s%s" % (e["time"], e["title"], (" (%s)" % e["sub"]) if e.get("sub") else ""))
+        a, z = datetime.datetime.fromtimestamp(g[0][0]), datetime.datetime.fromtimestamp(max(r[1] for r in g))
+        trips.append({"id": g[0][2]["id"], "title": ("رحلة " + dest) if dest else "رحلة",
+                      "dates": "%s – %s" % (_day_label(a), _day_label(z)) if a.date() != z.date() else _day_label(a),
+                      "count": len(g), "days": days, "share": "\n".join(share)})
+    return trips, single
+
+
+# ── الشحنات والحجوزات: فحص سريع كل ساعتين (بصمت، ينبهك بس لو فيه جديد) ──
+def email_quick(uid, t):
+    path = _mem_file(uid, "email-quick")
+    last = load(path, {}).get("at") or int(time.time() - 3 * 3600)
+    try:
+        emails = mail_fetch(max(time.time() - last, 3600) + 600)
+    except Exception as e:
+        sys.stderr.write("email quick: %s\n" % e)
+        return
+    save(path, {"at": int(time.time())})
+    u = find_user_by_id(uid)
+    model = pick_local_model(t.get("model") or u.get("last_model", ""))
+    if not emails or not model:
+        return
+    try:
+        _, _, news = email_extras(uid, dict(t, bills=False), emails, model)
+    except Exception as e:
+        sys.stderr.write("email quick: %s\n" % e)
+        return
+    if news:
+        send_push(uid, "الشحنات والحجوزات", " · ".join(news)[:180], {"open": "bookings"})
+
+
+def email_quick_worker():
+    while True:
+        time.sleep(600)
+        for u in load(USERS, {"users": []})["users"]:
+            if u.get("role") != "owner":
+                continue
+            t = next((x for x in u.get("tasks", []) if x.get("kind") == "email" and x.get("enabled")), None)
+            if not t or not (t.get("shipments") or t.get("bookings")) or t.get("running_since"):
+                continue
+            if time.time() - (load(_mem_file(u["id"], "email-quick"), {}).get("at") or 0) < 2 * 3600:
+                continue
+            h = datetime.datetime.now().hour
+            if h < 7 or h >= 23:   # بالليل ننام
+                continue
+            try:
+                email_quick(u["id"], t)
+            except Exception as e:
+                sys.stderr.write("email quick: %s\n" % e)
+
+
 # ── شاشة الأتمتة في التطبيق ──
 def auto_set(uid, key, enabled, req=None):
     req = req or {}
@@ -5141,7 +5420,7 @@ def auto_set(uid, key, enabled, req=None):
             return
         t = next((t for t in ts if t.get("kind") == key), None)
         raw = dict(d[3], kind=key, title=d[1], enabled=bool(enabled))
-        for k in ("time", "days", "repeat", "backup_server", "backup_path", "backup_hours"):
+        for k in ("time", "days", "repeat", "backups"):
             if k in req:
                 raw[k] = req[k]
         if t is None:
@@ -5171,17 +5450,22 @@ def auto_listing(u):
         t = next((t for t in ts if t.get("kind") == key), None)
         sched = "على طول · قراءة بس" if key == "watch" else (t or {}).get("schedule") or describe_schedule(dict(defaults or {}))
         if key == "backup" and t:
-            sv = next((s for s in load(CONFIG, {}).get("servers", []) if s["id"] == t.get("backup_server")), None)
-            sched += " · " + (sv["name"] if sv else "حدد السيرفر")
+            names = {x["id"]: x["name"] for x in load(CONFIG, {}).get("servers", [])}
+            got = [names[b["server"]] for b in t.get("backups") or [] if b.get("server") in names]
+            sched += " · " + ("، ".join(dict.fromkeys(got)) if got else "أضف سيرفر")
         if key == "readlater":
             sched += " · %d محفوظة" % len(load(_mem_file(u["id"], "readlater"), []))
         items.append({"key": key, "title": title, "enabled": bool(t and t.get("enabled")), "task": t["id"] if t else "",
                       "schedule": sched})
-    books = [booking_public(u["id"], b) for b in load(_mem_file(u["id"], "bookings"), []) if not b.get("done")]
+    raw_books = [b for b in load(_mem_file(u["id"], "bookings"), []) if not b.get("done")]
+    trips, single = build_trips(u["id"], raw_books)
+    in_trips = {e.get("booking") for tr in trips for d in tr["days"] for e in d["items"] if e.get("booking")}
+    trip_books = [booking_public(u["id"], b) for b in raw_books if b["id"] in in_trips]
+    books = [booking_public(u["id"], b) for b in single]
     books.sort(key=lambda b: b.get("start_ts") or 0)
     ships = [s for s in load(_mem_file(u["id"], "shipments"), [])]
     cfg = load(CONFIG, {})
-    return {"items": items, "bookings": books, "shipments": ships, "home": bool(u.get("home")),
+    return {"items": items, "trips": trips, "trip_bookings": trip_books, "bookings": books, "shipments": ships, "home": bool(u.get("home")),
             "maps": bool(cfg.get("google_maps_key")),
             "servers": [{"id": s["id"], "name": s["name"]} for s in cfg.get("servers", [])] if owner else []}
 
@@ -5321,6 +5605,7 @@ def main():
         _load_pending()
         threading.Thread(target=kuma_watcher, daemon=True).start()
         threading.Thread(target=booking_worker, daemon=True).start()
+        threading.Thread(target=email_quick_worker, daemon=True).start()
         print("البوابة شغالة على %s:%d" % (host, port), flush=True)
         server.serve_forever()
 
