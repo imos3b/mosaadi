@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.27.0"
+VERSION = "1.29.2"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -780,6 +780,36 @@ class Gateway(BaseHTTPRequestHandler):
         if method == "POST":
             req = json.loads(self.body() or b"{}")
             key = str(req.get("key", ""))
+            if "live" in req:
+                update_user(u["id"], lambda x: x.update(live_off=not bool(req["live"])))
+                if not req["live"]:
+                    for k in [k for k in LIVE_SENT if k[0] == u["id"]]:
+                        LIVE_SENT.pop(k, None)
+                return self.reply(200, auto_listing(find_user_by_id(u["id"])))
+            txt = str(req.get("text") or "").strip()
+            num, link = tracking_from_links(re.findall(r"https?://\S+", txt))
+            if not num and re.fullmatch(r"[A-Za-z0-9\-]{8,40}", txt) and re.search(r"\d{5}", txt):
+                num = txt.upper()
+            if num:
+                # رقم تتبع ملصوق (أو رابط تتبع): نضيفه للشحنات مباشرة
+                path = _mem_file(u["id"], "shipments")
+                ships = load(path, [])
+                if not any(x.get("tracking") == num for x in ships):
+                    rec = {"key": _key("ship", num), "vendor": "", "carrier": "", "tracking": num, "status": "",
+                           "created": int(time.time()), "updated": int(time.time())}
+                    if link and num in link:
+                        rec["link"] = link[:400]
+                    ships.append(rec)
+                    save(path, ships[-40:])
+                    has_key = bool(load(CONFIG, {}).get("track17_key"))
+                    added = ["📦 أضفت رقم التتبع %s%s" % (num, "" if has_key else " (حط مفتاح 17TRACK عشان أتابعه)")]
+                    if has_key:
+                        threading.Thread(target=t17_tick, args=(u["id"],), daemon=True).start()
+                else:
+                    added = ["📦 رقم التتبع %s موجود من قبل" % num]
+                out = auto_listing(find_user_by_id(u["id"]))
+                out["added"] = added
+                return self.reply(200, out)
             if req.get("text"):
                 # تأكيد حجز (أو شحنة) ملصوق من التطبيق: نطلّع الحجز ونضيفه
                 model = pick_local_model(u.get("last_model", ""))
@@ -1163,6 +1193,17 @@ class Gateway(BaseHTTPRequestHandler):
         env = "sandbox" if req.get("env") == "sandbox" else "production"
         if not 32 <= len(token) <= 200:
             return self.error(400, "رمز التنبيهات غلط.")
+        if req.get("platform") in ("live_start", "live"):
+            # الآيفون: رموز الحالة الحية (تبدأ من البوابة، أو تحدّث وحدة شغّالة)
+            lid = str(req.get("id", ""))[:60]
+            def put(x):
+                if req["platform"] == "live_start":
+                    x["live_start"] = ([t for t in x.get("live_start", []) if t["token"] != token]
+                                       + [{"token": token, "env": env}])[-5:]
+                elif lid:
+                    x.setdefault("live_tokens", {})[lid] = {"token": token, "env": env}
+            update_user(u["id"], put)
+            return self.reply(200, {"push": True})
         with LOCK:
             data = load(USERS, {"users": []})
             for x in data["users"]:
@@ -1291,6 +1332,13 @@ class Gateway(BaseHTTPRequestHandler):
                             shared[k] = v
                         else:
                             shared.pop(k, None)
+                if "track17_key" in req:
+                    # مفتاح 17TRACK لتتبع الشحنات: على الماك بس
+                    v = re.sub(r"[^A-Za-z0-9_\-]", "", str(req["track17_key"] or ""))[:80]
+                    if v:
+                        cfg["track17_key"] = v
+                    else:
+                        cfg.pop("track17_key", None)
                 if "google_maps_key" in req:
                     # مفتاح Google Maps لوقت الطلعة مع الزحمة: على الماك بس
                     v = re.sub(r"[^A-Za-z0-9_\-]", "", str(req["google_maps_key"] or ""))[:80]
@@ -3863,6 +3911,58 @@ def emlx_bodies(root, mailbox_urls, rowids):
     return found
 
 
+TRACK_PARAM = re.compile(r"(?:track(?:ing)?[_-]?(?:num(?:ber)?s?|no|id)?|tracknumbers|awb|shipment(?:number|id)?|waybill|"
+                         r"consignment|tid|trackingid|tracking-id|parcel|barcode)$", re.I)
+TRACK_HOST = re.compile(r"(track|smsa|aramex|splonline|spl\.|naqel|dhl|fedex|ups\.com|imile|jtexpress|jt-express|aymakan|"
+                        r"zajil|ajex|thabit|smsaexpress|saudipost|shipa|17track|parcel|logistic|shipment|delivery)", re.I)
+
+
+def tracking_from_links(links):
+    """رقم التتبع من روابط إيميل الشحن (مثل ?tracknumbers=123 أو /track/123). يرجع (رقم، رابط)."""
+    for l in links:
+        try:
+            u = urllib.parse.urlsplit(l)
+        except ValueError:
+            continue
+        if not TRACK_HOST.search(u.netloc + u.path):
+            continue
+        for k, vals in urllib.parse.parse_qs(u.query).items():
+            if TRACK_PARAM.search(k):
+                for v in vals:
+                    v = v.split(",")[0].strip()
+                    if re.fullmatch(r"[A-Za-z0-9\-]{6,40}", v) and re.search(r"\d{4}", v):
+                        return v, l
+        m = re.search(r"/(?:track(?:ing)?|shipment|awb|waybill)s?/([A-Za-z0-9\-]{6,40})(?:/|$)", u.path, re.I)
+        if m and re.search(r"\d{4}", m.group(1)):
+            return m.group(1), l
+    return None, (links[0] if links else None)
+
+
+def emlx_links(root, mbox, rowid):
+    """الروابط (href) من ملف الإيميل نفسه: الملخص المحفوظ في Mail ما فيه روابط."""
+    m = re.match(r"^[a-z]+://([^/]+)/(.+)$", mbox or "")
+    if not m or not root:
+        return []
+    d = os.path.join(root, urllib.parse.unquote(m.group(1)), urllib.parse.unquote(m.group(2)).replace("/", ".mbox/") + ".mbox")
+    for dp, _, files in os.walk(d):
+        for f in files:
+            if f.split(".")[0] == str(rowid) and f.endswith(".emlx"):
+                try:
+                    with open(os.path.join(dp, f), "rb") as fh:
+                        raw = fh.read(3_000_000).decode("utf-8", "replace")
+                except OSError:
+                    return []
+                raw = re.sub(r"=\r?\n", "", raw).replace("=3D", "=")   # quoted-printable
+                links = re.findall(r'href=["\']?(https?://[^"\'\s>]+)', raw, re.I) or re.findall(r"https?://[^\s\"'<>)]+", raw)
+                out = []
+                for l in links:
+                    l = htmllib.unescape(l)
+                    if l not in out and TRACK_HOST.search(l):
+                        out.append(l)
+                return out[:20]
+    return []
+
+
 def mail_fetch_db(since_sec):
     """يقرأ قاعدة بيانات Mail مباشرة (سريع، قراءة بس). يحتاج «الوصول الكامل للقرص» لبايثون البوابة."""
     import sqlite3
@@ -3914,7 +4014,8 @@ def mail_fetch_db(since_sec):
         out.append({"id": (mid or str(rid))[:200], "from": sender, "name": (name or addr or "").strip('" '),
                     "subject": ((prefix or "") + (subj or "")).strip()[:200],
                     "at": datetime.datetime.fromtimestamp(at or 0).isoformat(timespec="seconds"),
-                    "account": acc, "read": bool(read), "body": re.sub(r"\n{3,}", "\n\n", body)[:2500]})
+                    "account": acc, "read": bool(read), "body": re.sub(r"\n{3,}", "\n\n", body)[:2500],
+                    "rid": rid, "mbox": url or "", "mroot": root})
     return out
 
 
@@ -4974,6 +5075,18 @@ def email_extras(uid, t, emails, model, force=False):
     cand = [(i, e) for i, e in enumerate(emails) if force or EXTRACT_CUES.search(e["subject"] + " " + e["body"][:600])][:25]
     if not cand:
         return [], [], []
+    if flags.get("shipments"):
+        for _, e in cand:
+            if e.get("rid") and re.search(r"(شحن|توصيل|طلب|ship|deliver|track|order)", e["subject"] + e["body"][:400], re.I):
+                try:
+                    links = emlx_links(e.get("mroot"), e.get("mbox"), e["rid"])
+                except Exception:
+                    links = []
+                num, link = tracking_from_links(links)
+                if num:
+                    e["body"] = "رقم التتبع (من رابط التتبع): %s\n%s" % (num, e["body"])
+                if link:
+                    e["track_link"] = link
     listing = "\n\n".join("%d. من: %s\nالعنوان: %s\n%s" % (n + 1, e["from"], e["subject"], e["body"][:900])
                           for n, (_, e) in enumerate(cand))
     try:
@@ -5021,9 +5134,18 @@ def email_extras(uid, t, emails, model, force=False):
             if old is None:
                 old = {"key": k, "vendor": vendor, "carrier": carrier, "tracking": tracking, "status": "", "created": int(time.time())}
                 ships.append(old)
+            if old.get("source") == "17track":
+                status = ""   # شركة الشحن أدق من الإيميل
+            src_email = cand[x["i"] - 1][1] if isinstance(x.get("i"), int) and 0 < x["i"] <= len(cand) else {}
+            if not tracking:
+                tracking = re.sub(r"^.*?:\s*", "", (re.search(r"رقم التتبع \(من رابط التتبع\): (\S+)", src_email.get("body", "")) or [None, ""])[1])
+            if src_email.get("track_link") and not old.get("link"):
+                old["link"] = src_email["track_link"][:400]
+            if tracking and not old.get("tracking"):
+                old["tracking"] = tracking
             changed = status and status != old.get("status")
-            old.update(status=status or old.get("status", ""), updated=int(time.time()), eta=str(x.get("eta", ""))[:10],
-                       carrier=carrier or old.get("carrier", ""))
+            old.update(status=status or old.get("status", ""), updated=int(time.time()),
+                       eta=str(x.get("eta", ""))[:10] or old.get("eta", ""), carrier=carrier or old.get("carrier", ""))
             if "وصل" in status:
                 old["delivered"] = int(time.time())
             title = "شحنة %s%s" % (vendor or "", (" · " + carrier) if carrier else "")
@@ -5064,6 +5186,8 @@ def email_extras(uid, t, emails, model, force=False):
     ships = [s for s in ships if not (s.get("delivered") and now - s["delivered"] > 3 * 86400) and now - s.get("updated", now) < 30 * 86400]
     save(ships_path, ships[-40:])
     save(books_path, books[-40:])
+    if load(CONFIG, {}).get("track17_key") and any(x.get("tracking") and not x.get("t17") for x in ships):
+        threading.Thread(target=t17_tick, args=(uid,), daemon=True).start()
     if new_keys or new_tasks:
         def put(x):
             x["auto_keys"] = (x.get("auto_keys", []) + new_keys)[-300:]
@@ -5354,6 +5478,89 @@ def build_trips(uid, books):
     return trips, single
 
 
+# ── تتبع الشحنات من شركة الشحن نفسها (17TRACK): ياخذ رقم التتبع من الإيميل ويسأل كل نص ساعة ──
+T17 = "https://api.17track.net/track/v2.2/"
+T17_STATUS = {"InfoReceived": "انشحنت", "InTransit": "في الطريق", "AvailableForPickup": "جاهزة للاستلام",
+              "OutForDelivery": "خرجت للتوصيل", "DeliveryFailure": "ما قدروا يوصلونها", "Delivered": "وصلت",
+              "Exception": "فيها مشكلة", "Expired": "انتهى التتبع", "NotFound": "للحين ما ظهرت عند شركة الشحن"}
+
+
+def t17_call(op, numbers):
+    key = load(CONFIG, {}).get("track17_key")
+    if not key or not numbers:
+        return {}
+    req = urllib.request.Request(T17 + op, data=json.dumps([{"number": n} for n in numbers]).encode(), method="POST",
+                                 headers={"17token": key, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read())
+
+
+def t17_tick(uid):
+    path = _mem_file(uid, "shipments")
+    ships = load(path, [])
+    todo = [x for x in ships if x.get("tracking") and len(x["tracking"]) >= 6 and not x.get("delivered")]
+    if not todo:
+        return
+    changed, news = False, []
+    new = [x for x in todo if not x.get("t17")]
+    if new:
+        try:
+            out = t17_call("register", [x["tracking"] for x in new])
+            ok = {a.get("number") for a in (out.get("data") or {}).get("accepted", [])}
+            # «مسجّل من قبل» يعتبر نجاح
+            ok |= {a.get("number") for a in (out.get("data") or {}).get("rejected", [])
+                   if (a.get("error") or {}).get("code") == -18019901}
+            for x in new:
+                if x["tracking"] in ok:
+                    x["t17"] = int(time.time())
+                    changed = True
+        except Exception as e:
+            sys.stderr.write("17track register: %s\n" % e)
+    reg = [x for x in todo if x.get("t17")]
+    if reg:
+        try:
+            out = t17_call("gettrackinfo", [x["tracking"] for x in reg])
+        except Exception as e:
+            sys.stderr.write("17track: %s\n" % e)
+            out = {}
+        info = {a.get("number"): a.get("track_info") or {} for a in (out.get("data") or {}).get("accepted", [])}
+        for x in reg:
+            ti = info.get(x["tracking"])
+            if not ti:
+                continue
+            code = (ti.get("latest_status") or {}).get("status") or ""
+            ev = ti.get("latest_event") or {}
+            status = T17_STATUS.get(code, x.get("status", ""))
+            where = (ev.get("location") or "").strip()
+            eta = ((((ti.get("time_metrics") or {}).get("estimated_delivery_date") or {}).get("from")) or "")[:10]
+            if status != x.get("status") or (ev.get("description") and ev.get("description") != x.get("event")):
+                if status != x.get("status") and code not in ("NotFound",):
+                    news.append("📦 شحنة %s: %s%s" % (x.get("vendor", ""), status, (" · " + where) if where else ""))
+                x.update(status=status, event=(ev.get("description") or "")[:120], where=where[:60], updated=int(time.time()),
+                         source="17track")
+                if eta:
+                    x["eta"] = eta
+                if code == "Delivered":
+                    x["delivered"] = int(time.time())
+                changed = True
+    if changed:
+        save(path, ships)
+    if news:
+        send_push(uid, "الشحنات", " · ".join(news)[:180], {"open": "bookings"})
+
+
+def t17_worker():
+    while True:
+        time.sleep(1800)
+        if not load(CONFIG, {}).get("track17_key") or not 7 <= datetime.datetime.now().hour < 23:
+            continue
+        for u in load(USERS, {"users": []})["users"]:
+            try:
+                t17_tick(u["id"])
+            except Exception as e:
+                sys.stderr.write("17track: %s\n" % e)
+
+
 # ── الشحنات والحجوزات: فحص سريع كل ساعتين (بصمت، ينبهك بس لو فيه جديد) ──
 def email_quick(uid, t):
     path = _mem_file(uid, "email-quick")
@@ -5395,6 +5602,201 @@ def email_quick_worker():
                 email_quick(u["id"], t)
             except Exception as e:
                 sys.stderr.write("email quick: %s\n" % e)
+
+
+# ══ الحالة الحية: Live Activity في الآيفون (شاشة القفل والـ Dynamic Island)، وإشعار ثابت في الأندرويد ══
+LIVE_SENT = {}   # (uid, live id) → آخر حالة انرسلت
+LIVE_FILE = os.path.join(HOME, "live-sent.json")
+
+
+def _live_save():
+    # نحفظها عشان لو انعادت البوابة ما تبدأ نفس الحالة مرة ثانية
+    try:
+        save(LIVE_FILE, {"%s|%s" % k: v for k, v in LIVE_SENT.items()})
+    except Exception:
+        pass
+
+
+def _live_load():
+    for k, v in (load(LIVE_FILE, {}) or {}).items():
+        a, _, b = k.partition("|")
+        LIVE_SENT.setdefault((a, b), v)
+
+
+def _ts(v):
+    t = iso_ts(v) if v else 0
+    return int(t) if t else 0
+
+
+def _phase_text(fs, now, dep, arr):
+    if fs.get("cancelled"):
+        return "انلغت", "bad"
+    if fs.get("diverted"):
+        return "تحوّلت لمطار ثاني", "bad"
+    if fs.get("act_in"):
+        return "وصلت", "ok"
+    if fs.get("act_out"):
+        return "في الجو", "ok"
+    d = fs.get("delay") or 0
+    if d >= 15:
+        return "متأخرة %d دقيقة" % d, "warn"
+    if dep and dep - now <= 45 * 60:
+        return "الصعود", "warn"
+    return "في وقتها", "ok"
+
+
+def live_items(u):
+    """الأشياء اللي تستاهل حالة حية الحين: رحلات، قطارات، تاكسي، شحنات خرجت للتوصيل."""
+    now = time.time()
+    uid = u["id"]
+    out = []
+    tasks = {t["id"]: t for t in u.get("tasks", [])}
+    books = [b for b in load(_mem_file(uid, "bookings"), []) if not b.get("done")]
+    used_flights = set()
+    # الطيران: من حجز أو من مهمة متابعة رحلة
+    flights = [(b, tasks.get(b.get("flight_task"))) for b in books if b.get("type") == "flight"]
+    flights += [(None, t) for t in tasks.values() if t.get("kind") == "flight" and t.get("enabled")
+                and not any(b.get("flight_task") == t["id"] for b in books)]
+    for b, ft in flights:
+        fs = (ft or {}).get("flight_state") or {}
+        dep = _ts(fs.get("act_out") or fs.get("est_out") or fs.get("sched_out")) or (int(booking_start(uid, b)) if b else 0)
+        arr = _ts(fs.get("act_in") or fs.get("est_in") or fs.get("sched_in"))
+        if not dep or dep <= 0:
+            continue
+        end = (arr or dep + 4 * 3600) + 45 * 60
+        if not (dep - 4 * 3600 <= now <= end) or fs.get("cancelled") and now > dep:
+            continue
+        fid = (b or {}).get("id") or ft["id"]
+        used_flights.add(fid)
+        status, tone = _phase_text(fs, now, dep, arr)
+        o, d = fs.get("origin") or {}, fs.get("dest") or {}
+        if fs.get("act_in"):
+            line1 = " · ".join(x for x in (("البوابة %s" % fs["gate_in"]) if fs.get("gate_in") else "",
+                                            ("العفش على السير %s" % fs["baggage"]) if fs.get("baggage") else "") if x)
+        else:
+            line1 = " · ".join(x for x in (("صالة %s" % fs["term_out"]) if fs.get("term_out") else "",
+                                            ("البوابة %s" % fs["gate_out"]) if fs.get("gate_out") else "البوابة ما تحددت") if x)
+        line2 = ""
+        if b and b.get("leave_at") and not b.get("leave") and now < b["leave_at"] + 600:
+            line2 = "اطلع للمطار %s" % _hm(datetime.datetime.fromtimestamp(b["leave_at"]))
+        flight = (ft or {}).get("flight") or (b or {}).get("flight") or ""
+        out.append({"id": "f-" + fid, "kind": "flight", "icon": "airplane",
+                    "title": flight or (b or {}).get("title", "رحلة"), "subtitle": (b or {}).get("title", "") if flight else "",
+                    "left": o.get("code") or "", "right": d.get("code") or "", "leftSub": _hm(datetime.datetime.fromtimestamp(dep)),
+                    "rightSub": _hm(datetime.datetime.fromtimestamp(arr)) if arr else "",
+                    "dep": dep, "arr": arr or 0, "status": status, "tone": tone, "line1": line1, "line2": line2,
+                    "leaveAt": int(b["leave_at"]) if b and b.get("leave_at") else 0, "end": int(end)})
+    for b in books:
+        st = booking_start(uid, b)
+        if st <= 0:
+            continue
+        if b.get("type") == "train":
+            en = _parse_local(b.get("end", ""))
+            arr = int(en.timestamp()) if en else 0
+            end = (arr or st + 2 * 3600) + 15 * 60
+            if not (st - 3 * 3600 <= now <= end):
+                continue
+            line2 = ("اطلع للمحطة %s" % _hm(datetime.datetime.fromtimestamp(b["leave_at"]))) if b.get("leave_at") and now < b["leave_at"] + 600 else ""
+            out.append({"id": "t-" + b["id"], "kind": "train", "icon": "tram.fill", "title": b["title"], "subtitle": b.get("location", ""),
+                        "left": "", "right": b.get("city", ""), "leftSub": _hm(datetime.datetime.fromtimestamp(st)),
+                        "rightSub": _hm(en) if en else "", "dep": int(st), "arr": arr,
+                        "status": "انطلق" if now >= st else "في وقته", "tone": "ok", "line1": b.get("details", ""), "line2": line2,
+                        "leaveAt": int(b.get("leave_at") or 0), "end": int(end)})
+        elif b.get("type") == "taxi":
+            if not (st - 30 * 60 <= now <= st + 10 * 60):
+                continue
+            out.append({"id": "x-" + b["id"], "kind": "taxi", "icon": "car.fill", "title": b["title"], "subtitle": b.get("location", ""),
+                        "left": "", "right": "", "leftSub": "", "rightSub": "", "dep": int(st), "arr": 0,
+                        "status": "وصل وقته" if now >= st else "قرّب", "tone": "warn" if now >= st - 600 else "ok",
+                        "line1": b.get("details", ""), "line2": "", "leaveAt": 0, "end": int(st + 10 * 60)})
+    for s in load(_mem_file(uid, "shipments"), []):
+        st = s.get("status", "")
+        if "للتوصيل" in st and not s.get("delivered") and now - s.get("updated", 0) < 12 * 3600:
+            out.append({"id": "s-" + s["key"], "kind": "shipment", "icon": "shippingbox.fill",
+                        "title": "شحنة %s" % s.get("vendor", ""), "subtitle": s.get("carrier", ""),
+                        "left": "", "right": "", "leftSub": "", "rightSub": "", "dep": 0, "arr": 0,
+                        "status": "خرجت للتوصيل", "tone": "ok", "line1": s.get("tracking", ""), "line2": "",
+                        "leaveAt": 0, "end": int(s.get("updated", now) + 12 * 3600)})
+    return out
+
+
+def _live_apns(u, token, payload):
+    apns = load(CONFIG, {}).get("apns")
+    if not apns:
+        return False
+    host = "api.sandbox.push.apple.com" if token.get("env") == "sandbox" else "api.push.apple.com"
+    try:
+        r = subprocess.run(
+            ["curl", "-sS", "--http2", "-m", "20", "-w", "\n%{http_code}",
+             "-H", "authorization: bearer " + apns_jwt(apns),
+             "-H", "apns-topic: " + apns.get("topic", "com.imosaab.mosaadi") + ".push-type.liveactivity",
+             "-H", "apns-push-type: liveactivity", "-H", "apns-priority: 10",
+             "--data-binary", "@-", "https://%s/3/device/%s" % (host, token["token"])],
+            input=json.dumps(payload, ensure_ascii=False).encode(), capture_output=True, timeout=30)
+        out = r.stdout.decode(errors="replace").rsplit("\n", 1)
+        if out[-1].strip() != "200":
+            sys.stderr.write("live push %s: %s\n" % (out[-1].strip(), out[0][:200]))
+            return False
+        return True
+    except Exception as e:
+        sys.stderr.write("live push: %s\n" % e)
+        return False
+
+
+def live_send(u, item, event):
+    """event: start / update / end. الآيفون: Live Activity. الأندرويد: إشعار ثابت."""
+    uid = u["id"]
+    state = {k: item[k] for k in ("title", "subtitle", "left", "right", "leftSub", "rightSub", "dep", "arr",
+                                    "status", "tone", "line1", "line2", "leaveAt", "icon")}
+    now = int(time.time())
+    if u.get("up"):
+        send_unifiedpush(u, item["title"], item["status"], {"live": dict(state, id=item["id"], kind=item["kind"], event=event)})
+    tokens = u.get("live_tokens", {})
+    aps = {"timestamp": now, "event": event, "content-state": state}
+    if event == "end":
+        aps["dismissal-date"] = now + 15 * 60
+    if event == "start":
+        aps.update({"attributes-type": "MosaadiLiveAttributes", "attributes": {"liveID": item["id"], "kind": item["kind"]},
+                    "alert": {"title": item["title"], "body": item["status"]}})
+        for t in u.get("live_start", []):
+            _live_apns(u, t, {"aps": aps})
+    elif tokens.get(item["id"]):
+        _live_apns(u, tokens[item["id"]], {"aps": aps})
+
+
+def live_tick(u):
+    if u.get("live_off"):
+        return
+    uid = u["id"]
+    items = {i["id"]: i for i in live_items(u)}
+    sent = {k[1]: v for k, v in LIVE_SENT.items() if k[0] == uid}
+    for lid, it in items.items():
+        key = json.dumps({k: v for k, v in it.items() if k != "end"}, sort_keys=True, ensure_ascii=False)
+        if lid not in sent:
+            live_send(u, it, "start")
+            LIVE_SENT[(uid, lid)] = key
+        elif sent[lid] != key:
+            live_send(u, it, "update")
+            LIVE_SENT[(uid, lid)] = key
+    for lid in set(sent) - set(items):
+        last = json.loads(sent[lid])
+        live_send(u, dict(last, id=lid), "end")
+        LIVE_SENT.pop((uid, lid), None)
+    if {k[1]: v for k, v in LIVE_SENT.items() if k[0] == uid} != sent:
+        _live_save()
+    if any(k not in items for k in u.get("live_tokens", {})):
+        update_user(uid, lambda x: x.update(live_tokens={k: v for k, v in x.get("live_tokens", {}).items() if k in items}))
+
+
+def live_worker():
+    _live_load()
+    while True:
+        time.sleep(60)
+        for u in load(USERS, {"users": []})["users"]:
+            try:
+                live_tick(u)
+            except Exception as e:
+                sys.stderr.write("live: %s\n" % e)
 
 
 # ── شاشة الأتمتة في التطبيق ──
@@ -5465,8 +5867,8 @@ def auto_listing(u):
     books.sort(key=lambda b: b.get("start_ts") or 0)
     ships = [s for s in load(_mem_file(u["id"], "shipments"), [])]
     cfg = load(CONFIG, {})
-    return {"items": items, "trips": trips, "trip_bookings": trip_books, "bookings": books, "shipments": ships, "home": bool(u.get("home")),
-            "maps": bool(cfg.get("google_maps_key")),
+    return {"live": not u.get("live_off"), "items": items, "trips": trips, "trip_bookings": trip_books, "bookings": books, "shipments": ships, "home": bool(u.get("home")),
+            "maps": bool(cfg.get("google_maps_key")), "tracking": bool(cfg.get("track17_key")),
             "servers": [{"id": s["id"], "name": s["name"]} for s in cfg.get("servers", [])] if owner else []}
 
 
@@ -5535,6 +5937,7 @@ def shared_settings(u):
         out["wake_token"] = cfg["wake_token"]
     out["flights"] = bool(cfg.get("aeroapi_key"))   # متابعة الرحلات جاهزة؟
     out["maps"] = bool(cfg.get("google_maps_key"))
+    out["tracking"] = bool(cfg.get("track17_key"))
     return out
 
 
@@ -5606,6 +6009,8 @@ def main():
         threading.Thread(target=kuma_watcher, daemon=True).start()
         threading.Thread(target=booking_worker, daemon=True).start()
         threading.Thread(target=email_quick_worker, daemon=True).start()
+        threading.Thread(target=live_worker, daemon=True).start()
+        threading.Thread(target=t17_worker, daemon=True).start()
         print("البوابة شغالة على %s:%d" % (host, port), flush=True)
         server.serve_forever()
 
