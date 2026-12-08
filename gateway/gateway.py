@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.29.2"
+VERSION = "1.29.3"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -710,6 +710,11 @@ class Gateway(BaseHTTPRequestHandler):
             if method == "POST":
                 req = json.loads(self.body() or b"{}")
                 res = {}
+                # ملخص الإيميل يقرأ Mail اللي في الماك (حسابات المالك)، ومهام السيرفرات للمالك بس
+                if u.get("role") != "owner" and (req.get("kind") in ("email", "watch", "updates", "disk", "backup") or
+                                                 next((t.get("kind") for t in u.get("tasks", []) if t["id"] == req.get("id")), "")
+                                                 in ("email", "watch", "updates", "disk", "backup")):
+                    return self.error(403, "هذي المهمة للمالك بس، لأنها تقرأ إيميل الماك أو السيرفرات.")
 
                 def put(x):
                     ts = x.setdefault("tasks", [])
@@ -3502,6 +3507,8 @@ def run_task(uid, t):
     text, sources = "", []
     if t.get("kind") == "flight":
         return run_flight(uid, t)
+    if t.get("kind") in ("email", "watch", "updates", "disk", "backup") and (find_user_by_id(uid) or {}).get("role") != "owner":
+        return {"text": ""}   # احتياط: ما تشتغل إلا للمالك
     if t.get("kind") == "email":
         return run_email(uid, t)
     runners = {"updates": run_updates, "disk": run_disk, "backup": run_backup, "readlater": run_readlater}
