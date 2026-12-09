@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.29.3"
+VERSION = "1.29.4"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -801,7 +801,7 @@ class Gateway(BaseHTTPRequestHandler):
                 ships = load(path, [])
                 if not any(x.get("tracking") == num for x in ships):
                     rec = {"key": _key("ship", num), "vendor": "", "carrier": "", "tracking": num, "status": "",
-                           "created": int(time.time()), "updated": int(time.time())}
+                           "created": int(time.time()), "updated": int(time.time()), "manual": True}
                     if link and num in link:
                         rec["link"] = link[:400]
                     ships.append(rec)
@@ -5502,6 +5502,65 @@ def t17_call(op, numbers):
         return json.loads(r.read())
 
 
+# ── حصة 17TRACK: الخطة المجانية 200 رقم للأبد. نوفّرها ونحسبها ──
+T17_FILE = os.path.join(HOME, "track17.json")
+T17_MAX_AGE = 21 * 86400   # ما نسجّل شحنة أقدم من ٣ أسابيع
+_t17_lock = threading.Lock()
+
+
+def t17_plausible(num, manual=False):
+    """رقم شكله رقم تتبع فعلاً (مو رقم طلب أو فاتورة)."""
+    n = (num or "").strip().upper()
+    if not re.fullmatch(r"[A-Z0-9\-]{8,40}", n):
+        return False
+    digits = sum(c.isdigit() for c in n)
+    if manual:
+        return digits >= 5
+    # أرقام الطلبات فيها شرطات غالباً (مثل طلب أمازون 112-1234567-1234567)، وأرقام التتبع لا
+    if "-" in n or len(set(n)) < 4 or digits < 8:
+        return False
+    # أشكال معروفة: UPS، البريد الدولي (XX123456789CN)، أمازون، أو أرقام طويلة (أرامكس، DHL، سمسا…)
+    return bool(re.fullmatch(r"1Z[A-Z0-9]{16}", n) or re.fullmatch(r"[A-Z]{2}\d{9}[A-Z]{2}", n)
+                or re.fullmatch(r"TBA\d{9,15}", n) or re.fullmatch(r"\d{10,30}", n)
+                or (len(n) >= 10 and digits >= len(n) * 0.6))
+
+
+def t17_quota(refresh=False):
+    """الحصة: من 17TRACK نفسها (getquota)، ونحفظها عشان التطبيق يعرضها."""
+    st = load(T17_FILE, {})
+    if refresh or time.time() - st.get("at", 0) > 6 * 3600:
+        try:
+            d = (t17_call_raw("getquota", {}).get("data") or {})
+            if "quota_remain" in d:
+                st.update(total=d.get("quota_total"), used=d.get("quota_used"), remain=d.get("quota_remain"), at=int(time.time()))
+                if (d.get("quota_remain") or 0) > 0:
+                    st["exhausted"] = False
+                save(T17_FILE, st)
+        except Exception as e:
+            sys.stderr.write("17track quota: %s\n" % e)
+    return st
+
+
+def t17_call_raw(op, body):
+    key = load(CONFIG, {}).get("track17_key")
+    if not key:
+        return {}
+    req = urllib.request.Request(T17 + op, data=json.dumps(body).encode(), method="POST",
+                                 headers={"17token": key, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read())
+
+
+def t17_exhausted(uid):
+    """خلصت الحصة: نرجع للإيميل، وننبهك مرة وحدة بس."""
+    st = load(T17_FILE, {})
+    first = not st.get("exhausted")
+    st.update(exhausted=True, remain=0, at=int(time.time()))
+    save(T17_FILE, st)
+    if first:
+        send_push(uid, "17TRACK", "خلصت الحصة المجانية (200 رقم). الشحنات الجديدة بتتابعها من الإيميل مثل قبل.", {"open": "bookings"})
+
+
 def t17_tick(uid):
     path = _mem_file(uid, "shipments")
     ships = load(path, [])
@@ -5509,20 +5568,42 @@ def t17_tick(uid):
     if not todo:
         return
     changed, news = False, []
-    new = [x for x in todo if not x.get("t17")]
+    now = int(time.time())
+    # نسجّل بس: رقم شكله رقم تتبع، وشحنة جديدة (أو رقم لصقته بنفسك)، وما خلصت الحصة
+    new = [x for x in todo if not x.get("t17") and not x.get("t17_skip")
+           and t17_plausible(x["tracking"], x.get("manual"))
+           and (x.get("manual") or now - (x.get("created") or now) <= T17_MAX_AGE)]
+    if new and load(T17_FILE, {}).get("exhausted"):
+        new = []
     if new:
-        try:
-            out = t17_call("register", [x["tracking"] for x in new])
-            ok = {a.get("number") for a in (out.get("data") or {}).get("accepted", [])}
-            # «مسجّل من قبل» يعتبر نجاح
-            ok |= {a.get("number") for a in (out.get("data") or {}).get("rejected", [])
-                   if (a.get("error") or {}).get("code") == -18019901}
-            for x in new:
-                if x["tracking"] in ok:
-                    x["t17"] = int(time.time())
-                    changed = True
-        except Exception as e:
-            sys.stderr.write("17track register: %s\n" % e)
+        with _t17_lock:
+            try:
+                out = t17_call("register", [x["tracking"] for x in new])
+                data = out.get("data") or {}
+                ok = {a.get("number") for a in data.get("accepted", [])}
+                for a in data.get("rejected", []):
+                    err = a.get("error") or {}
+                    msg = str(err.get("message", "")).lower()
+                    if err.get("code") == -18019901:          # «مسجّل من قبل» يعتبر نجاح
+                        ok.add(a.get("number"))
+                    elif "quota" in msg or "insufficient" in msg or "limit" in msg:
+                        t17_exhausted(uid)
+                    else:                                        # رقم ما تعرفه 17TRACK: ما نعيد نحاول عليه
+                        for x in new:
+                            if x["tracking"] == a.get("number"):
+                                x["t17_skip"] = now
+                                changed = True
+                for x in new:
+                    if x["tracking"] in ok:
+                        x["t17"] = now
+                        changed = True
+                if ok:
+                    st = load(T17_FILE, {})
+                    st["local_used"] = st.get("local_used", 0) + len(ok)
+                    save(T17_FILE, st)
+                    t17_quota(refresh=True)
+            except Exception as e:
+                sys.stderr.write("17track register: %s\n" % e)
     reg = [x for x in todo if x.get("t17")]
     if reg:
         try:
@@ -5554,6 +5635,20 @@ def t17_tick(uid):
         save(path, ships)
     if news:
         send_push(uid, "الشحنات", " · ".join(news)[:180], {"open": "bookings"})
+
+
+def _t17_public():
+    """للتطبيق: كم باقي. ما ننتظر 17TRACK هنا، نحدّث بالخلفية لو قديم."""
+    st = load(T17_FILE, {})
+    if time.time() - st.get("at", 0) > 6 * 3600:
+        threading.Thread(target=t17_quota, kwargs={"refresh": True}, daemon=True).start()
+    remain = st.get("remain")
+    if remain is None and st.get("local_used"):
+        remain = max(0, 200 - st["local_used"])   # تقريبي لين توصل الحصة من 17TRACK
+    if remain is None and not st.get("exhausted"):
+        return None
+    return {"remain": 0 if st.get("exhausted") else remain, "total": st.get("total") or 200,
+            "exhausted": bool(st.get("exhausted"))}
 
 
 def t17_worker():
@@ -5876,6 +5971,7 @@ def auto_listing(u):
     cfg = load(CONFIG, {})
     return {"live": not u.get("live_off"), "items": items, "trips": trips, "trip_bookings": trip_books, "bookings": books, "shipments": ships, "home": bool(u.get("home")),
             "maps": bool(cfg.get("google_maps_key")), "tracking": bool(cfg.get("track17_key")),
+            "tracking_quota": _t17_public() if cfg.get("track17_key") else None,
             "servers": [{"id": s["id"], "name": s["name"]} for s in cfg.get("servers", [])] if owner else []}
 
 
