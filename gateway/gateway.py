@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.29.4"
+VERSION = "1.30.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -38,6 +38,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -4137,6 +4138,52 @@ def mail_mark_read(uid, since_sec, ids):
     threading.Thread(target=work, daemon=True).start()
 
 
+# ── نتيجة مرتبة للتطبيق: سطر ملخص (head) وكروت (cards) بدل النص الطويل ──
+_ALERT_SENDER = re.compile(r"uptime|kuma|monitor|alert|nagios|zabbix|grafana|statuscake|pingdom", re.I)
+_ALERT_NOTE = re.compile(r"طافي|طايح|واقف|ما يرد|down|offline|ريستارت|انقطع", re.I)
+_URGENT = re.compile(r"ادفع|تدفع|الدفع|سداد|تسدد|موعد|قبل |ينتهي|تنتهي|آخر يوم|عاجل|معلّق|معلق|يروح عليك|يلغى|ينلغي", re.I)
+
+
+def pretty_sender(e):
+    """اسم المرسل الواضح: الاسم لو فيه، وإلا اسم الموقع من الإيميل (no-reply@bitwarden.space ← Bitwarden)."""
+    name = (e.get("name") or "").strip()
+    if name and "@" not in name:
+        return name[:40]
+    addr = re.search(r"[\w.+-]+@([\w-]+(?:\.[\w-]+)+)", (e.get("from") or "") + " " + name)
+    if not addr:
+        return (name or "؟")[:40]
+    parts = addr.group(1).lower().split(".")
+    core = parts[-2] if len(parts) >= 2 else parts[0]
+    if core in ("co", "com", "net", "org", "gov", "edu") and len(parts) >= 3:
+        core = parts[-3]
+    return core.capitalize()[:40]
+
+
+def email_cards(reply, info, to_mark, marking, mode):
+    alerts = [e for e in reply if _ALERT_SENDER.search(e.get("from", "") + " " + e.get("name", "")) and _ALERT_NOTE.search(e.get("note", "") + " " + e.get("subject", ""))]
+    act = [e for e in reply if e not in alerts]
+    act.sort(key=lambda e: 0 if _URGENT.search(e.get("note", "")) else 1)
+    cards = [{"type": "email", "title": pretty_sender(e), "sub": e.get("note") or e.get("subject", ""),
+              "account": account_label(e.get("account")), "urgent": bool(_URGENT.search(e.get("note", ""))),
+              "reply_to": pretty_sender(e), "section": "act"} for e in act]
+    if alerts:
+        cards.append({"type": "alerts", "title": "تنبيهات المراقبة · %d" % len(alerts),
+                      "sub": "، ".join(e.get("note") or e.get("subject", "") for e in alerts)[:200], "section": "alerts"})
+    if marking:
+        n_info = sum(1 for e in to_mark if e["id"] in {x["id"] for x in info})
+        cards.append({"type": "read", "title": "خليتها مقروءة · %d" % len(to_mark),
+                      "sub": "%d للعلم، و%d إعلانات" % (n_info, len(to_mark) - n_info) if mode != "all" or not reply
+                      else "ومنها اللي تحتاج رد", "section": "read"})
+    parts = []
+    if act:
+        parts.append("%d تحتاج منك شي" % len(act))
+    if alerts:
+        parts.append("%d تنبيهات سيرفرات" % len(alerts))
+    head = {"level": "warn" if (act or alerts) else "ok",
+            "text": "، و".join(parts) if parts else "ما فيه شي يحتاج منك شي"}
+    return head, cards
+
+
 def run_email(uid, t):
     u = find_user_by_id(uid)
     if not u:
@@ -4219,6 +4266,13 @@ def run_email(uid, t):
         mail_mark_read(uid, since + 300, [e["id"] for e in to_mark])
     text = "\n".join(lines)
     run = {"at": int(time.time()), "text": text, "sources": [], "items": extra_items}
+    if not err and emails:
+        run["head"], run["cards"] = email_cards(reply, info, to_mark, marking, mode)
+        if extra_lines:
+            run["more"] = "\n".join(extra_lines)
+    elif not err:
+        run["head"] = {"level": "ok", "text": "ما وصلك إيميل جديد"}
+        run["cards"] = []
     path = _mem_file(uid, "task-" + re.sub(r"[^0-9a-f]", "", t["id"]))
     runs = load(path, [])
     runs.insert(0, run)
@@ -4910,6 +4964,16 @@ def check_backup(sv, path, hours, prev):
     return res
 
 
+def backup_path_suggest(sv, path):
+    """المسار غلط؟ ندوّر على أقرب مجلد نسخ موجود في السيرفر (نفس المجلد الأب، أو /opt/backups)."""
+    import difflib
+    parent = os.path.dirname(path.rstrip("/")) or "/"
+    r = ssh_run(sv, "ls -d %s/*/ /opt/backups/*/ 2>/dev/null" % shlex.quote(parent), timeout=30)
+    cands = sorted({x.strip().rstrip("/") for x in r.get("output", "").splitlines() if x.strip().startswith("/")})
+    best = difflib.get_close_matches(path.rstrip("/"), cands, n=1, cutoff=0.6)
+    return best[0] if best and best[0] != path.rstrip("/") else None
+
+
 def run_backup(uid, t):
     servers = {x["id"]: x for x in load(CONFIG, {}).get("servers", [])}
     lst = t.get("backups")
@@ -4927,9 +4991,14 @@ def run_backup(uid, t):
         _task_done(uid, t, text)
         return {"text": text}
     results = []
-    for b in targets:
+    for i, b in enumerate(targets):
         sv = servers[b["server"]]
         r = check_backup(sv, b["path"], b["hours"], prev_items.get("%s|%s" % (sv["name"], b["path"])))
+        r["index"] = i
+        if not r["ok"] and r.get("summary", "").startswith("ما لقيت"):
+            sug = backup_path_suggest(sv, b["path"])
+            if sug:
+                r["suggest"] = sug
         results.append(r)
     ok = all(r["ok"] for r in results)
     multi = len(results) > 1
@@ -4941,7 +5010,14 @@ def run_backup(uid, t):
         "، ".join("%s: %s" % (r["server"], r["summary"]) for r in bad)
     save(last_path, {"at": now, "ok": ok, "summary": summary, "items": results})
     items = [{"type": "backup", "title": r["server"], "sub": r["summary"], "warn": not r["ok"]} for r in results]
-    _task_runs_add(uid, t, {"at": now, "text": text, "sources": [], "items": items})
+    cards = [{"type": "backup", "title": r["server"], "sub": r["summary"], "warn": not r["ok"], "path": r["path"],
+              "index": r["index"], "suggest": r.get("suggest")} for r in results]
+    n_ok = sum(1 for r in results if r["ok"])
+    head = {"level": "ok" if ok else "warn",
+            "text": ("كلها سليمة (%d)" % n_ok) if ok else
+                    ("%d سليمة، و%s تحتاج انتباه" % (n_ok, "وحدة" if len(bad) == 1 else str(len(bad))) if n_ok else
+                     ("تحتاج انتباه" if len(bad) == 1 else "%d تحتاج انتباه" % len(bad)))}
+    _task_runs_add(uid, t, {"at": now, "text": text, "sources": [], "items": items, "head": head, "cards": cards})
     _task_done(uid, t, text)
     if bad or not t.get("last_run"):
         send_push(uid, t.get("title") or "النسخ الاحتياطي",
