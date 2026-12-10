@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.30.0"
+VERSION = "1.31.1"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -417,6 +417,10 @@ class Gateway(BaseHTTPRequestHandler):
                 return self.automations_api(u, method)
             if path == "/gateway/readlater":
                 return self.readlater_api(u, method)
+            if path == "/gateway/backup/check" and method == "POST":
+                return self.backup_check_api(u)
+            if path == "/gateway/skills":
+                return self.skills_api(u, method)
             if path == "/gateway/eta" and method == "POST":
                 return self.eta_api(u)
             if path == "/gateway/me/home" and method == "POST":
@@ -516,6 +520,7 @@ class Gateway(BaseHTTPRequestHandler):
 
     # ── Ollama مع التحقق من الصلاحيات ──
     def ollama(self, u, method, rest):
+        self.skill_used = None
         upstream = load(CONFIG, {})["upstreams"]["ollama"]
         owner = u["role"] == "owner"
         if not owner and rest not in OLLAMA_MEMBER_PATHS:
@@ -531,6 +536,15 @@ class Gateway(BaseHTTPRequestHandler):
             with_images = bool(req.get("images")) or any(m.get("images") for m in msgs)
             if with_images and not has(u, "images"):
                 return self.error(403, "إرسال الصور مو مسموح لك.")
+            # المهارات: لو رسالتك تطابق مهارة، نضيف تعليماتها
+            if rest == "/api/chat" and self.headers.get("X-Skills") != "off":
+                try:
+                    sk = skill_apply(u, req)
+                    if sk:
+                        self.skill_used = sk["name"]
+                        data = json.dumps(req).encode()
+                except Exception as e:
+                    sys.stderr.write("skills: %s\n" % e)
 
         if rest == "/api/tags" and method == "GET" and not owner:
             # نعرض له الموديلات المسموحة بس
@@ -839,6 +853,113 @@ class Gateway(BaseHTTPRequestHandler):
             save(path, [b for b in load(path, []) if b["id"] != bid])
         return self.reply(200, auto_listing(find_user_by_id(u["id"])))
 
+    def backup_check_api(self, u):
+        """وأنت تعدّل مسار النسخ: موجود؟ وإذا لا، وش أقرب مسار في السيرفر."""
+        if u["role"] != "owner":
+            return self.error(403, "للمالك بس.")
+        req = json.loads(self.body() or b"{}")
+        servers = {x["id"]: x for x in load(CONFIG, {}).get("servers", [])}
+        sv = servers.get(str(req.get("server", "")))
+        path = str(req.get("path", "")).strip()
+        if not sv or not path.startswith("/"):
+            return self.reply(200, {"exists": None})
+        r = ssh_run(sv, "test -d %s && echo YES || echo NO" % shlex.quote(path.rstrip("/") or "/"), timeout=20)
+        out = r.get("output", "")
+        if "YES" in out:
+            return self.reply(200, {"exists": True})
+        if "NO" not in out:
+            return self.reply(200, {"exists": None, "error": "ما قدرت أوصل للسيرفر."})
+        return self.reply(200, {"exists": False, "suggest": backup_path_suggest(sv, path)})
+
+    def skills_api(self, u, method):
+        owner = u["role"] == "owner"
+        if method == "GET":
+            lst = [x for x in skills_all() if owner or (x.get("enabled") and x.get("audience") == "all")]
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if q.get("id"):
+                x = next((s for s in lst if s["id"] == q["id"][0]), None)
+                if not x:
+                    return self.error(404, "ما لقيت المهارة.")
+                return self.reply(200, dict(skill_public(x, owner), body=skill_body(x["id"])))
+            return self.reply(200, {"skills": [skill_public(x, owner) for x in lst]})
+        if not owner:
+            return self.error(403, "المهارات يضيفها المالك بس.")
+        req = json.loads(self.body() or b"{}") if method in ("POST", "DELETE") else {}
+        if method == "DELETE":
+            sid = str(req.get("id", ""))
+            lst = skills_all()
+            if not any(x["id"] == sid for x in lst):
+                return self.error(404, "ما لقيت المهارة.")
+            save(SKILLS_FILE, [x for x in lst if x["id"] != sid])
+            shutil.rmtree(os.path.join(SKILLS_DIR, os.path.basename(sid)), ignore_errors=True)
+            return self.reply(200, {"skills": [skill_public(x, True) for x in skills_all()]})
+        action = req.get("action")
+        if action == "preview":
+            try:
+                if req.get("url"):
+                    found, source = skill_from_url(str(req["url"]))
+                elif req.get("file"):
+                    raw = base64.b64decode(req["file"])
+                    found = _skill_found(_zip_files(raw)) if raw[:2] == b"PK" else _skill_found({"SKILL.md": raw})
+                    source = ""
+                elif req.get("text"):
+                    t = str(req["text"])
+                    if not t.lstrip().startswith("---"):
+                        nm = str(req.get("name") or "مهارة جديدة")[:80]
+                        t = "---\nname: %s\ndescription: %s\n---\n%s" % (nm, str(req.get("description") or "")[:300], t)
+                    found, source = _skill_found({"SKILL.md": t.encode()}), ""
+                else:
+                    return self.error(400, "ما فيه شي أقرأه.")
+            except urllib.error.HTTPError as e:
+                return self.error(422, "GitHub رد بـ %d. تأكد إن الرابط صحيح والمستودع عام." % e.code)
+            except (ValueError, zipfile.BadZipFile, OSError) as e:
+                return self.error(422, "ما قدرت أقرأ المهارة: %s" % e)
+            if not found:
+                return self.error(422, "ما لقيت ملف SKILL.md.")
+            token = secrets.token_hex(8)
+            for k in [k for k, v in SKILL_PENDING.items() if time.time() - v["at"] > 1800]:
+                SKILL_PENDING.pop(k, None)
+            SKILL_PENDING[token] = {"found": found, "source": source, "at": time.time()}
+            names = {x["name"] for x in skills_all()}
+            return self.reply(200, {"token": token, "source": source, "skills": [
+                {"index": i, "name": f["name"], "description": f["description"], "preview": f["body"][:600],
+                 "lines": f["lines"], "scripts": f["scripts"], "files": len(f["files"]), "exists": f["name"] in names,
+                 "long": len(f["body"]) > SKILL_MAX_BODY} for i, f in enumerate(found)]})
+        if action == "install":
+            p = SKILL_PENDING.pop(str(req.get("token", "")), None)
+            if not p:
+                return self.error(410, "انتهت المعاينة. أضفها من جديد.")
+            pick = req.get("indexes")
+            chosen = [f for i, f in enumerate(p["found"]) if pick is None or i in pick]
+            recs = [skill_install(f, p["source"], str(req.get("audience", "owner")), u["id"]) for f in chosen]
+            return self.reply(200, {"installed": [skill_public(r, True) for r in recs],
+                                    "skills": [skill_public(x, True) for x in skills_all()]})
+        if action in ("toggle", "audience"):
+            lst = skills_all()
+            for x in lst:
+                if x["id"] == req.get("id"):
+                    if action == "toggle":
+                        x["enabled"] = bool(req.get("enabled"))
+                    else:
+                        x["audience"] = "all" if req.get("audience") == "all" else "owner"
+            save(SKILLS_FILE, lst)
+            return self.reply(200, {"skills": [skill_public(x, True) for x in lst]})
+        if action == "update":
+            x = next((s for s in skills_all() if s["id"] == req.get("id")), None)
+            if not x or not x.get("source"):
+                return self.error(400, "هالمهارة ما لها رابط أحدّثها منه.")
+            try:
+                found, source = skill_from_url("https://" + x["source"])
+            except Exception as e:
+                return self.error(422, "ما قدرت أحدّثها: %s" % e)
+            f = next((f for f in found if f["name"] == x["name"]), found[0] if len(found) == 1 else None)
+            if not f:
+                return self.error(422, "ما لقيت المهارة في الرابط.")
+            same = hashlib.sha256(f["body"].encode()).hexdigest()[:16] == x.get("hash")
+            rec = skill_install(f, x["source"], x.get("audience", "owner"), u["id"])
+            return self.reply(200, {"changed": not same, "skill": skill_public(rec, True)})
+        return self.error(400, "طلب غير معروف.")
+
     def readlater_api(self, u, method):
         if not has(u, "chat"):
             return self.error(403, "ما عندك صلاحية.")
@@ -1094,6 +1215,8 @@ class Gateway(BaseHTTPRequestHandler):
         self.send_response(job.status or 502)
         self.send_header("Content-Type", "application/x-ndjson")
         self.send_header("X-Job-Id", job.id)
+        if getattr(self, "skill_used", None):
+            self.send_header("X-Skill", urllib.parse.quote(self.skill_used))
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
         i = 0
@@ -1247,6 +1370,8 @@ class Gateway(BaseHTTPRequestHandler):
 
         self.send_response(r.status)
         self.send_header("Content-Type", r.getheader("Content-Type", "application/json"))
+        if getattr(self, "skill_used", None):
+            self.send_header("X-Skill", urllib.parse.quote(self.skill_used))
         if method == "HEAD":
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -1590,6 +1715,7 @@ class Gateway(BaseHTTPRequestHandler):
         return self.me(find_user_by_id(u["id"]))
 
     def claude(self, u, method, rest):
+        self.skill_used = None
         if not has(u, "claude"):
             return self.error(403, "Claude مو مسموح لك.")
         if (method, rest) not in (("POST", "/v1/messages"), ("GET", "/v1/models")):
@@ -1607,6 +1733,15 @@ class Gateway(BaseHTTPRequestHandler):
         data = self.body() if method == "POST" else None
         if data and not has(u, "images") and b'"type":"image"' in data.replace(b" ", b""):
             return self.error(403, "إرسال الصور مو مسموح لك.")
+        if data and self.headers.get("X-Skills") != "off":
+            try:
+                req = json.loads(data)
+                sk = skill_apply(u, req)
+                if sk:
+                    self.skill_used = sk["name"]
+                    data = json.dumps(req).encode()
+            except Exception as e:
+                sys.stderr.write("skills: %s\n" % e)
 
         def counted(status):
             if counting and status == 200:
@@ -4968,10 +5103,287 @@ def backup_path_suggest(sv, path):
     """المسار غلط؟ ندوّر على أقرب مجلد نسخ موجود في السيرفر (نفس المجلد الأب، أو /opt/backups)."""
     import difflib
     parent = os.path.dirname(path.rstrip("/")) or "/"
-    r = ssh_run(sv, "ls -d %s/*/ /opt/backups/*/ 2>/dev/null" % shlex.quote(parent), timeout=30)
+    # المجلد الأب ممكن ما نقدر نقرأه (صلاحية «يمر» بس)، فنجرّب كمان /opt/backups/<اسم السيرفر>
+    r = ssh_run(sv, "ls -d %s/*/ /opt/backups/*/ 2>/dev/null; h=$(hostname); [ -d /opt/backups/$h ] && echo /opt/backups/$h"
+                % shlex.quote(parent), timeout=30)
     cands = sorted({x.strip().rstrip("/") for x in r.get("output", "").splitlines() if x.strip().startswith("/")})
     best = difflib.get_close_matches(path.rstrip("/"), cands, n=1, cutoff=0.6)
     return best[0] if best and best[0] != path.rstrip("/") else None
+
+
+
+# ══════════ المهارات (Skills) ══════════
+# مجلد لكل مهارة فيه SKILL.md (اسم ووصف فوق، وتعليمات تحت). البوابة تختار المهارة المناسبة لكل رسالة
+# وتضيف تعليماتها. السكربتات تنحفظ مع المهارة بس ما تشتغل أبداً من البوابة.
+SKILLS_DIR = os.path.join(HOME, "skills")
+SKILLS_FILE = os.path.join(HOME, "skills.json")
+SKILL_PENDING = {}            # معاينة قبل التثبيت: token → {"found": [...], "source": ..., "at": ...}
+SKILL_SCRIPT_EXT = (".py", ".sh", ".js", ".ts", ".rb", ".pl", ".ps1", ".bat", ".cmd", ".php", ".go", ".swift", ".kts")
+SKILL_MAX_BODY = 8000         # الموديلات المحلية ما تتحمل تعليمات أطول
+
+
+def skill_parse(text):
+    """يقرأ SKILL.md: الاسم والوصف من فوق (frontmatter)، والباقي تعليمات."""
+    text = text.replace("\r\n", "\n").lstrip("﻿")
+    meta, body = {}, text
+    m = re.match(r"^---\n(.*?)\n---\n?(.*)$", text, re.S)
+    if m:
+        body = m.group(2)
+        for line in m.group(1).splitlines():
+            mm = re.match(r"^([A-Za-z_\-]+)\s*:\s*(.*)$", line)
+            if mm:
+                meta[mm.group(1).lower()] = mm.group(2).strip().strip('"\'')
+    name = meta.get("name") or (re.search(r"^#\s+(.+)$", body, re.M) or [None, ""])[1] or "مهارة"
+    desc = meta.get("description") or next((l.strip() for l in body.splitlines() if l.strip() and not l.startswith("#")), "")
+    return name.strip()[:80], desc.strip()[:400], body.strip()
+
+
+def _skill_found(files, base=""):
+    """من ملفات (مسار ← بايتات): كل مجلد فيه SKILL.md يصير مهارة."""
+    out = []
+    for path in sorted(files):
+        if path.rsplit("/", 1)[-1].lower() != "skill.md":
+            continue
+        folder = path.rsplit("/", 1)[0] if "/" in path else ""
+        if base and not (folder == base or folder.startswith(base + "/") or path == base):
+            continue
+        try:
+            name, desc, body = skill_parse(files[path].decode("utf-8", "replace"))
+        except Exception:
+            continue
+        pre = folder + "/" if folder else ""
+        own = {k[len(pre):]: v for k, v in files.items() if k.startswith(pre) and not k.endswith("/")}
+        # مهارة داخل مهارة: الملفات تروح للأقرب
+        own = {k: v for k, v in own.items() if "/" not in k or not any(
+            k.startswith(f + "/") for f in {x.rsplit("/", 1)[0] for x in own if x.lower().endswith("skill.md") and "/" in x})}
+        scripts = sorted(k for k in own if k.lower().endswith(SKILL_SCRIPT_EXT))
+        out.append({"name": name, "description": desc, "body": body, "files": own, "scripts": scripts,
+                    "folder": folder, "lines": body.count("\n") + 1})
+        if len(out) >= 30:
+            break
+    return out
+
+
+def _zip_files(data, strip_top=False):
+    files = {}
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        total = 0
+        for i in z.infolist()[:2000]:
+            if i.is_dir() or i.file_size > 2_000_000:
+                continue
+            name = i.filename.replace("\\", "/")
+            if name.startswith("/") or ".." in name.split("/") or "__MACOSX" in name:
+                continue
+            if strip_top and "/" in name:
+                name = name.split("/", 1)[1]
+            total += i.file_size
+            if total > 30_000_000:
+                break
+            files[name] = z.read(i)
+    return files
+
+
+def _http_get(url, limit=40_000_000):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mosaadi-Gateway", "Accept": "*/*"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        data = r.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("الملف أكبر من اللازم.")
+    return data
+
+
+def _github_zip(owner, repo, ref=""):
+    """المستودع كملف zip: من رابط الأرشيف (ما له حد طلبات)، وإذا فشل من الـ API."""
+    o, r = urllib.parse.quote(owner), urllib.parse.quote(repo)
+    urls = ["https://github.com/%s/%s/archive/%s.zip" % (o, r, urllib.parse.quote(ref or "HEAD", safe="/")),
+            "https://api.github.com/repos/%s/%s/zipball%s" % (o, r, ("/" + urllib.parse.quote(ref, safe="")) if ref else "")]
+    err = None
+    for u in urls:
+        try:
+            return _http_get(u)
+        except urllib.error.HTTPError as e:
+            err = e
+    raise err
+
+
+def skill_from_url(url):
+    """رابط GitHub (مستودع، مجلد، ملف SKILL.md، raw، gist) أو رابط مباشر لملف SKILL.md أو .skill/.zip."""
+    url = url.strip()
+    u = urllib.parse.urlsplit(url)
+    if u.scheme not in ("http", "https"):
+        raise ValueError("الرابط لازم يبدأ بـ https.")
+    host = (u.hostname or "").lower()
+    parts = [p for p in u.path.split("/") if p]
+    if host == "github.com" and len(parts) >= 2:
+        owner, repo = parts[0], parts[1].removesuffix(".git")
+        ref, sub = "", ""
+        if len(parts) >= 4 and parts[2] in ("tree", "blob"):
+            # الفرع ممكن يكون فيه «/»: نجرّب من الأطول للأقصر لين يطلع ملف المستودع
+            rest = parts[3:]
+            ref, sub = rest[0], "/".join(rest[1:])
+        files = _zip_files(_github_zip(owner, repo, ref), strip_top=True)
+        if sub.lower().endswith("skill.md"):
+            sub = sub.rsplit("/", 1)[0] if "/" in sub else ""
+        elif sub and not any(k.startswith(sub + "/") for k in files):
+            # الفرع فيه «/»: نزحزح الحد بين الفرع والمسار
+            raise ValueError("ما لقيت المجلد في المستودع. انسخ الرابط من صفحة GitHub نفسها.")
+        found = _skill_found(files, sub)
+        return found, "github.com/%s/%s%s" % (owner, repo, ("/" + sub) if sub else "")
+    if host == "raw.githubusercontent.com" and len(parts) >= 4:
+        owner, repo, ref = parts[0], parts[1], parts[2]
+        path = "/".join(parts[3:])
+        folder = path.rsplit("/", 1)[0] if "/" in path else ""
+        if path.lower().endswith("skill.md"):
+            # نجيب المجلد كامل عشان الملفات المرافقة
+            try:
+                files = _zip_files(_github_zip(owner, repo, ref), strip_top=True)
+                found = _skill_found(files, folder)
+                if found:
+                    return found, "github.com/%s/%s/%s" % (owner, repo, folder)
+            except Exception:
+                pass
+    if host == "gist.github.com" and len(parts) >= 2:
+        gid = parts[-1]
+        g = json.loads(_http_get("https://api.github.com/gists/%s" % gid))
+        files = {k: (v.get("content") or "").encode() for k, v in g.get("files", {}).items()}
+        md = next((k for k in files if k.lower() == "skill.md"), None) or next((k for k in files if k.lower().endswith(".md")), None)
+        if not md:
+            raise ValueError("الـ gist ما فيه SKILL.md.")
+        files["SKILL.md"] = files.pop(md)
+        return _skill_found(files), "gist.github.com/%s" % gid
+    data = _http_get(url)
+    if data[:2] == b"PK":
+        return _skill_found(_zip_files(data)), host + u.path
+    return _skill_found({"SKILL.md": data}), host + u.path
+
+
+def skill_slug(name):
+    base = re.sub(r"[^a-z0-9\-]+", "-", name.lower()).strip("-")[:40]
+    return base or "skill-" + secrets.token_hex(3)
+
+
+def skills_all():
+    return load(SKILLS_FILE, [])
+
+
+def skill_install(found, source, audience, by):
+    lst = skills_all()
+    existing = next((x for x in lst if x["name"] == found["name"] or (source and x.get("source") == source
+                                                                     and x.get("folder") == found.get("folder"))), None)
+    sid = existing["id"] if existing else skill_slug(found["name"])
+    while not existing and any(x["id"] == sid for x in lst):
+        sid = skill_slug(found["name"]) + "-" + secrets.token_hex(2)
+    folder = os.path.join(SKILLS_DIR, sid)
+    if os.path.isdir(folder):
+        shutil.rmtree(folder)
+    for rel, data in found["files"].items():
+        dest = os.path.realpath(os.path.join(folder, rel))
+        if not dest.startswith(os.path.realpath(folder) + os.sep):
+            continue
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "wb") as f:
+            f.write(data)
+        os.chmod(dest, 0o600)     # ولا ملف قابل للتشغيل
+    if not found["files"]:
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "SKILL.md"), "w") as f:
+            f.write(found["body"])
+    rec = {"id": sid, "name": found["name"], "description": found["description"], "enabled": True,
+           "audience": audience if audience in ("all", "owner") else "owner", "source": source or "",
+           "folder": found.get("folder", ""), "scripts": found["scripts"], "lines": found["lines"],
+           "installed": int(time.time()), "by": by,
+           "hash": hashlib.sha256(found["body"].encode()).hexdigest()[:16]}
+    if existing:
+        rec["enabled"] = existing.get("enabled", True)
+        lst = [rec if x["id"] == sid else x for x in lst]
+    else:
+        lst.append(rec)
+    save(SKILLS_FILE, lst)
+    return rec
+
+
+def skill_body(sid):
+    try:
+        with open(os.path.join(SKILLS_DIR, sid, "SKILL.md"), encoding="utf-8", errors="replace") as f:
+            return skill_parse(f.read())[2]
+    except OSError:
+        return ""
+
+
+_AR_NORM = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ى": "ي", "ة": "ه", "ؤ": "و", "ئ": "ي"})
+_SKILL_STOP = {"لما", "اذا", "عشان", "على", "في", "من", "الى", "او", "مع", "عن", "هذا", "هذي", "تطلب", "تسال", "يطلب",
+               "when", "the", "and", "for", "with", "user", "asks", "use", "this", "that", "you", "your", "skill"}
+
+
+def _skill_words(t):
+    t = re.sub(r"[ً-ْـ]", "", (t or "").lower()).translate(_AR_NORM)
+    out = set()
+    for w in re.findall(r"[\w]+", t):
+        if len(w) < 3 or w in _SKILL_STOP:
+            continue
+        if w.startswith("ال") and len(w) > 4:
+            w = w[2:]
+        out.add(w)
+    return out
+
+
+def skill_pick(u, text):
+    """المهارة المناسبة للرسالة: لو ذكرت اسمها، أو كلمات وصفها موجودة في رسالتك."""
+    if not text:
+        return None
+    owner = u.get("role") == "owner"
+    cands = [x for x in skills_all() if x.get("enabled") and (owner or x.get("audience") == "all")]
+    if not cands:
+        return None
+    low = text.lower()
+    words = _skill_words(text)
+    best, score = None, 0
+    for sk in cands:
+        if sk["name"].lower() in low or ("/" + sk["id"]) in low:
+            return sk
+        kw = _skill_words(sk["name"] + " " + sk["description"])
+        matched = [w for w in kw if any(w in x or x in w for x in words if len(x) >= 3)]
+        # كلمتين تطابق، أو كلمة وحدة طويلة ومميزة (مثل «فاتورة»)
+        hit = len(matched) + (0.5 if any(len(w) >= 5 for w in matched) else 0)
+        if hit > score:
+            best, score = sk, hit
+    return best if score >= 1.5 else None
+
+
+def skill_apply(u, req):
+    """يضيف تعليمات المهارة لرسالة النظام. يرجّع المهارة اللي استخدمها (أو None)."""
+    msgs = req.get("messages") or []
+    last = next((m for m in reversed(msgs) if m.get("role") == "user"), None)
+    content = last.get("content") if last else ""
+    if isinstance(content, list):
+        content = " ".join(c.get("text", "") for c in content if isinstance(c, dict))
+    sk = skill_pick(u, content if isinstance(content, str) else "")
+    if not sk:
+        return None
+    body = skill_body(sk["id"])[:SKILL_MAX_BODY]
+    if not body:
+        return None
+    note = ("\n\n## مهارة: %s\nاتبع هذي التعليمات في ردك. لو فيها أوامر تشغيل سكربتات، لا تقول إنك شغّلتها؛ "
+            "اكتب الأمر بس والمستخدم يقرر.\n\n%s" % (sk["name"], body))
+    if "system" in req and isinstance(req.get("system"), str):        # Claude
+        req["system"] = (req["system"] or "") + note
+    elif "system" in req and isinstance(req.get("system"), list):
+        req["system"].append({"type": "text", "text": note})
+    elif msgs and msgs[0].get("role") == "system":
+        msgs[0]["content"] = (msgs[0].get("content") or "") + note
+    elif "max_tokens" in req and "messages" in req:                   # Claude بدون system
+        req["system"] = note.strip()
+    else:
+        msgs.insert(0, {"role": "system", "content": note.strip()})
+    return sk
+
+
+def skill_public(x, owner):
+    out = {k: x.get(k) for k in ("id", "name", "description", "enabled", "audience", "source", "scripts", "lines", "installed")}
+    if not owner:
+        out.pop("source", None)
+    return out
+
 
 
 def run_backup(uid, t):
@@ -4994,7 +5406,7 @@ def run_backup(uid, t):
     for i, b in enumerate(targets):
         sv = servers[b["server"]]
         r = check_backup(sv, b["path"], b["hours"], prev_items.get("%s|%s" % (sv["name"], b["path"])))
-        r["index"] = i
+        r["index"] = (lst or []).index(b) if b in (lst or []) else i   # مكانها في قائمة المهمة نفسها
         if not r["ok"] and r.get("summary", "").startswith("ما لقيت"):
             sug = backup_path_suggest(sv, b["path"])
             if sug:
