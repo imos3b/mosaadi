@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.32.0"
+VERSION = "1.33.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -422,6 +422,8 @@ class Gateway(BaseHTTPRequestHandler):
                 return self.backup_check_api(u)
             if path == "/gateway/skills":
                 return self.skills_api(u, method)
+            if path == "/gateway/spend":
+                return self.spend_api(u, method)
             if path == "/gateway/travel":
                 return self.travel_api(u, method)
             if path.startswith("/gateway/checkin"):
@@ -875,6 +877,64 @@ class Gateway(BaseHTTPRequestHandler):
         if "NO" not in out:
             return self.reply(200, {"exists": None, "error": "ما قدرت أوصل للسيرفر."})
         return self.reply(200, {"exists": False, "suggest": backup_path_suggest(sv, path)})
+
+    def spend_api(self, u, method):
+        if u["role"] != "owner":
+            return self.error(403, "للمالك بس.")
+        uid = u["id"]
+        if method == "POST":
+            req = json.loads(self.body() or b"{}")
+            act = req.get("action")
+            with _SPEND_LOCK:
+                d = spend_load(uid)
+                st = d["settings"]
+                if act == "settings":
+                    for k in ("enabled", "sms", "mail", "subs", "weekly"):
+                        if k in req:
+                            st[k] = bool(req[k])
+                    for k in ("budget", "big"):
+                        if k in req:
+                            st[k] = max(0, min(int(_num(req[k])), 10_000_000))
+                    if isinstance(req.get("extra_senders"), list):
+                        st["extra_senders"] = [re.sub(r"[^\w .@-]", "", str(x))[:40] for x in req["extra_senders"] if str(x).strip()][:10]
+                elif act == "card":
+                    c = d["cards"].get(str(req.get("key", "")))
+                    if not c:
+                        return self.error(404, "ما لقيت البطاقة.")
+                    if "include" in req:
+                        c["include"] = bool(req["include"])
+                    if "label" in req:
+                        c["label"] = _norm(str(req["label"]))[:30]
+                elif act == "tx":
+                    t = d["tx"].get(str(req.get("id", "")))
+                    if not t:
+                        return self.error(404, "ما لقيت العملية.")
+                    if req.get("category") in SPEND_CATS:
+                        t["category"] = req["category"]
+                    if "excluded" in req:
+                        t["excluded"] = bool(req["excluded"])
+                elif act != "scan":
+                    return self.error(400, "طلب غلط.")
+                save(spend_file(uid), d)
+            if act in ("scan", "settings"):
+                threading.Thread(target=spend_tick, args=(uid, True), daemon=True).start()
+        d = spend_load(uid)
+        if not d["status"].get("last") and d["settings"]["enabled"] and method == "GET":
+            threading.Thread(target=spend_tick, args=(uid,), daemon=True).start()
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        month = q.get("month", [""])[0]
+        if not re.match(r"^\d{4}-\d{2}$", month):
+            month = None
+        s = spend_summary(d, month)
+        y, m = [int(x) for x in s["month"].split("-")]
+        a = time.mktime(datetime.date(y, m, 1).timetuple())
+        b = time.mktime((datetime.date(y, m, 1) + datetime.timedelta(days=32)).replace(day=1).timetuple())
+        txs = sorted((t for t in d["tx"].values() if a <= t["at"] < b), key=lambda t: -t["at"])[:300]
+        return self.reply(200, {"summary": s, "tx": [spend_public_tx(d, t) for t in txs],
+                                "settings": d["settings"], "categories": SPEND_CATS,
+                                "cards": [dict(v, key=k) for k, v in sorted(d["cards"].items())],
+                                "banks": [{"code": b0[0], "name": b0[1]} for b0 in BANKS],
+                                "status": d["status"], "scanning": _SPEND_LOCK.locked()})
 
     def travel_api(self, u, method):
         if u["role"] != "owner":
@@ -2964,8 +3024,14 @@ def build_context(u, q, conv=""):
     pctx = project_context(u, proj, q, qv) if proj else None
     if not pctx and EMAIL_CUES.search(q):
         pctx = email_context(u)   # «اكتب رد لإيميل أحمد»: آخر ملخص إيميل ومحتواه
+    spend = None
+    if u.get("role") == "owner" and SPEND_CUES.search(q):
+        try:
+            spend = spend_context(u)   # «كم صرفت هالشهر؟»
+        except Exception as e:
+            sys.stderr.write("spend ctx: %s\n" % e)
     return {"memory": [i["text"] for i in chosen], "items": public_items(chosen), "recall": recall,
-            "project": pctx,
+            "project": pctx, "spend": spend,
             "embeddings": not EMBED_STATE["missing"]}
 
 
@@ -4220,8 +4286,9 @@ def emlx_links(root, mbox, rowid):
     return []
 
 
-def mail_fetch_db(since_sec):
-    """يقرأ قاعدة بيانات Mail مباشرة (سريع، قراءة بس). يحتاج «الوصول الكامل للقرص» لبايثون البوابة."""
+def mail_fetch_db(since_sec, senders=None, limit=300):
+    """يقرأ قاعدة بيانات Mail مباشرة (سريع، قراءة بس). يحتاج «الوصول الكامل للقرص» لبايثون البوابة.
+    senders: لو موجودة، الإيميلات اللي عنوان مرسلها فيه وحدة منها بس (للمصروف)، وبدون حد لكل حساب."""
     import sqlite3
     import tempfile
     src = mail_db_path()
@@ -4244,14 +4311,16 @@ def mail_fetch_db(since_sec):
         q = ("SELECT m.ROWID, a.address, a.comment, %s s.subject, m.date_received, mb.url, m.read, %s, %s "
              "FROM messages m LEFT JOIN addresses a ON a.ROWID = m.sender LEFT JOIN subjects s ON s.ROWID = m.subject "
              "JOIN mailboxes mb ON mb.ROWID = m.mailbox %s %s "
-             "WHERE m.date_received > ? AND m.deleted = 0 AND (mb.url LIKE '%%/INBOX' OR mb.url LIKE '%%/Inbox') "
-             "ORDER BY m.date_received DESC LIMIT 300") % (
+             "WHERE m.date_received > ? AND m.deleted = 0 AND (mb.url LIKE '%%/INBOX' OR mb.url LIKE '%%/Inbox') %s "
+             "ORDER BY m.date_received DESC LIMIT %d") % (
             "m.subject_prefix," if "subject_prefix" in cols else "'',",
             "su.summary" if has_summary else "''",
             "g.message_id_header" if has_global else "''",
             "LEFT JOIN summaries su ON su.ROWID = m.summary" if has_summary else "",
-            "LEFT JOIN message_global_data g ON g.ROWID = m.global_message_id" if has_global else "")
-        rows = con.execute(q, (int(time.time() - since_sec),)).fetchall()
+            "LEFT JOIN message_global_data g ON g.ROWID = m.global_message_id" if has_global else "",
+            ("AND (%s)" % " OR ".join(["a.address LIKE ?"] * len(senders))) if senders else "",
+            int(limit))
+        rows = con.execute(q, (int(time.time() - since_sec),) + tuple("%%%s%%" % x for x in (senders or []))).fetchall()
         con.close()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -4264,7 +4333,7 @@ def mail_fetch_db(since_sec):
         acc_id = urllib.parse.unquote((re.match(r"^[a-z]+://([^/]+)/", url or "") or [None, ""])[1]).upper()
         acc = accounts.get(acc_id, "") or acc_id
         per[acc] = per.get(acc, 0) + 1
-        if per[acc] > EMAIL_MAX:
+        if per[acc] > EMAIL_MAX and not senders:
             continue
         sender = ("%s <%s>" % (name, addr)) if name else (addr or "")
         body = (summ or "").strip() or bodies.get(rid, "")
@@ -4562,7 +4631,11 @@ def email_context(u):
     if not last or time.time() - last.get("at", 0) > 7 * 24 * 3600:
         return None
     chunks = [{"file": "%s — %s" % (e["from"], e["subject"]),
-               "text": "التصنيف: %s · %s\n%s" % ("يحتاج رد" if e in last.get("reply", []) else "للعلم", e.get("note", ""), e["body"][:1800])}
+               "text": "التصنيف: %s · %s\n%s" % ("يحتاج رد" if e in last.get("reply", []) else "للعلم", e.get("note", ""), e["body"][:1800]),
+               # للتطبيق: الشارة باسم المرسل وورقة الإيميل لما تضغطها
+               "meta": {"kind": "mail", "from": pretty_sender(e), "subject": (e.get("subject") or "")[:120],
+                        "note": (e.get("note") or "")[:200], "account": account_label(e.get("account", "")),
+                        "at": int(last.get("at", 0))}}
               for e in (last.get("reply", []) + last.get("info", []))[:10]]
     return {"id": "", "name": "إيميلاتك",
             "instructions": ("هذي آخر إيميلات المستخدم المهمة من ملخص الإيميل. لو طلب رد، اكتب مسودة جاهزة بنفس لغة الإيميل "
@@ -5806,6 +5879,481 @@ def email_extras(uid, t, emails, model, force=False):
                     ts.insert(0, nt)
         update_user(uid, put)
     return lines, items, news
+
+
+# ── المصروف: يقرأ رسايل البنوك (SMS من تطبيق الرسائل في الماك) وإيميلاتها، ويحسب صرف الشهر ──
+# - للمالك بس. العمليات في spend.json (600) على الماك، وما تطلع لأحد من العائلة.
+# - يقرأ بس: ما يدفع ولا يحوّل ولا يرد على البنك.
+# - الرسايل: ~/Library/Messages/chat.db (يحتاج «إعادة توجيه الرسائل النصية» من الآيفون للماك، و«الوصول الكامل للقرص» لبايثون البوابة).
+SPEND_CUES = re.compile(r"(صرفت|صرفي|مصروف|مصاريف|مصروفات|كم دفعت|وش دفعت|ميزانيت|ميزانية|spent|spending|expenses)", re.I)
+SPEND_CATS = ["مطاعم وتوصيل", "بقالة", "بنزين", "اشتراكات", "تسوّق", "فواتير", "سفر", "صحة", "ترفيه", "ثاني"]
+SPEND_COUNTED = ("purchase", "bill", "withdrawal")
+BANKS = [
+    # (الرمز، الاسم، نمط اسم مرسل الـ SMS، دومين الإيميل)
+    ("amex", "American Express", r"amex|american ?express", "americanexpress"),
+    ("alinma", "الإنماء", r"alinma|inma", "alinma"),
+    ("rajhi", "الراجحي", r"rajhi", "alrajhi"),
+    ("bilad", "البلاد", r"bilad", "bankalbilad"),
+    ("saib", "SAIB", r"saib", "saib.com"),
+    ("sab", "SAB", r"^sabb?$|^sab[ _-]|sabb", "sab.com"),
+    ("snb", "الأهلي", r"snb|ahli|ncb", "alahli"),
+    ("bsf", "الفرنسي", r"bsf|fransi", "alfransi"),
+]
+FX = {"SAR": 1.0, "USD": 3.75, "EUR": 4.1, "GBP": 4.8, "AED": 1.02, "KWD": 12.2, "BHD": 9.95, "QAR": 1.03, "OMR": 9.75,
+      "EGP": 0.076, "TRY": 0.11, "JPY": 0.025}
+_SPEND_LOCK = threading.Lock()
+MSG_DB = os.path.expanduser("~/Library/Messages/chat.db")
+
+
+def spend_file(uid):
+    return _mem_file(uid, "spend")
+
+
+def spend_load(uid):
+    d = load(spend_file(uid), {})
+    d.setdefault("tx", {})
+    d.setdefault("cards", {})
+    d.setdefault("sms_row", 0)
+    d.setdefault("mail_at", 0)
+    d.setdefault("settings", {})
+    st = d["settings"]
+    st.setdefault("enabled", True)
+    st.setdefault("sms", True)
+    st.setdefault("mail", True)
+    st.setdefault("budget", 0)
+    st.setdefault("big", 1000)
+    st.setdefault("subs", True)
+    st.setdefault("weekly", True)
+    st.setdefault("extra_senders", [])
+    d.setdefault("sent", {})
+    d.setdefault("status", {})
+    return d
+
+
+def bank_of(sender):
+    s = (sender or "").strip().lower()
+    for code, name, pat, dom in BANKS:
+        if re.search(pat, s) or (dom and dom in s):
+            return code, name
+    return None, None
+
+
+def _ab_text(blob):
+    """نص الرسالة من attributedBody (لما عمود text فاضي في الماك الجديد)."""
+    try:
+        b = bytes(blob).split(b"NSString", 1)[1][5:]
+        if b[0] == 0x81:
+            n = int.from_bytes(b[1:3], "little")
+            b = b[3:3 + n]
+        else:
+            b = b[1:1 + b[0]]
+        return b.decode("utf-8", "ignore")
+    except Exception:
+        return ""
+
+
+def sms_fetch(after_row, since_ts, extra):
+    """رسايل البنوك الجديدة من تطبيق الرسائل (قراءة بس)."""
+    import sqlite3
+    import tempfile
+    if not os.path.exists(MSG_DB):
+        raise MailError("ما لقيت رسايل في الماك. في الآيفون: الإعدادات ← الرسائل ← إعادة توجيه الرسائل النصية، وفعّل الماك.")
+    tmp = tempfile.mkdtemp(prefix="sms-", dir=HOME)
+    try:
+        try:
+            for ext in ("", "-wal", "-shm"):
+                if os.path.exists(MSG_DB + ext):
+                    shutil.copy2(MSG_DB + ext, os.path.join(tmp, "chat" + ext))
+        except PermissionError:
+            raise MailError("البوابة تحتاج «الوصول الكامل للقرص» عشان تقرأ الرسائل.")
+        con = sqlite3.connect(os.path.join(tmp, "chat"), timeout=10)
+        rows = con.execute(
+            "SELECT m.ROWID, m.text, m.attributedBody, m.date, h.id FROM message m LEFT JOIN handle h ON h.ROWID = m.handle_id "
+            "WHERE m.is_from_me = 0 AND m.ROWID > ? ORDER BY m.ROWID LIMIT 5000", (int(after_row),)).fetchall()
+        con.close()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    out, last = [], after_row
+    for rid, text, ab, date, sender in rows:
+        last = max(last, rid)
+        code, name = bank_of(sender)
+        if not code and not any(x and x.lower() in (sender or "").lower() for x in extra):
+            continue
+        ts = (date or 0) / 1e9 if (date or 0) > 1e12 else (date or 0)
+        ts += 978307200   # من 2001
+        if ts < since_ts:
+            continue
+        body = (text or "").strip() or _ab_text(ab)
+        if body:
+            out.append({"id": "sms-%d" % rid, "src": "sms", "bank": code or "other", "bank_name": name or sender,
+                        "sender": sender or "", "at": int(ts), "text": body[:700]})
+    return out, last
+
+
+def spend_mail_fetch(since_sec):
+    doms = [b[3] for b in BANKS if b[3]]
+    rows = mail_fetch_db(since_sec, senders=doms, limit=1500) or []
+    out = []
+    for e in rows:
+        code, name = bank_of(e.get("from", ""))
+        try:
+            ts = int(datetime.datetime.fromisoformat(e["at"]).timestamp())
+        except Exception:
+            ts = int(time.time())
+        out.append({"id": "mail-%s" % e["id"][:120], "src": "mail", "bank": code or "other", "bank_name": name or e.get("name", ""),
+                    "sender": e.get("from", ""), "at": ts, "subject": e.get("subject", ""),
+                    "text": ("%s\n%s" % (e.get("subject", ""), e.get("body", "")))[:900]})
+    return out
+
+
+AMOUNT_RE = re.compile(r"(?:SAR|SR|ر\.?س|ريال|USD|EUR|AED|GBP|\$)\s*[:\-]?\s*\d[\d,]*(?:\.\d{1,2})?|\d[\d,]*(?:\.\d{1,2})?\s*(?:SAR|SR|ر\.?س|ريال|USD|EUR|AED|GBP)", re.I)
+OTP_RE = re.compile(r"(رمز التحقق|رمز التفعيل|كلمة المرور لمرة|OTP|verification code|one[- ]time|لا تشارك الرمز)", re.I)
+BUY_RE = re.compile(r"(شراء|purchase|POS|مدى|mada|apple pay|online|إنترنت|انترنت|نقاط البيع|سحب|withdraw|سداد|فاتورة|bill|"
+                    r"payment|خصم|debit|استرداد|refund|reversal|حوالة|transfer|مرفوض|declined)", re.I)
+
+
+def _num(s):
+    try:
+        return float(re.sub(r"[^\d.]", "", str(s).replace(",", "")) or 0)
+    except ValueError:
+        return 0.0
+
+
+CAT_HINTS = [
+    ("مطاعم وتوصيل", r"jahez|جاهز|hunger|هنقر|mrsool|مرسول|toyou|keeta|كيتا|careem|starbucks|ستاربكس|mcdonald|kfc|albaik|البيك|"
+                     r"مطعم|كافي|cafe|coffee|restaurant|pizza|burger|shawarma|شاورما|dunkin|tims|half million|barn"),
+    ("بقالة", r"panda|بنده|danube|الدانوب|tamimi|التميمي|othaim|العثيم|lulu|لولو|carrefour|كارفور|nesto|farm|المزرعة|سوبر ?ماركت|supermarket|ninja|نينجا|nana|نعناع"),
+    ("بنزين", r"aldrees|الدريس|sasco|ساسكو|naft|نفط|petromin|بترومين|محطة|fuel|gas station|بنزين"),
+    ("اشتراكات", r"netflix|نتفلكس|shahid|شاهد|spotify|apple\.com|icloud|youtube|osn|anghami|أنغامي|starz|chatgpt|openai|anthropic|claude|"
+                 r"disney|amazon prime|google one|microsoft|adobe|tod|اشتراك"),
+    ("تسوّق", r"amazon|أمازون|noon|نون|namshi|نمشي|shein|شي ان|ikea|ايكيا|extra|اكسترا|jarir|جرير|zara|h&m|centrepoint|سنتربوينت"),
+    ("فواتير", r"\bstc\b|mobily|موبايلي|zain|زين|كهرباء|\bsec\b|water|مياه|سداد|فاتورة"),
+    ("سفر", r"saudia|السعودية|flynas|ناس|flyadeal|أديل|riyadh ?air|booking\.com|airbnb|marriott|hilton|hotel|فندق|qatar ?airways|emirates"),
+    ("صحة", r"pharma|صيدلية|nahdi|النهدي|aldawaa|الدواء|hospital|مستشفى|clinic|عيادة|مختبر|lab"),
+    ("ترفيه", r"cinema|سينما|vox|muvi|amc|playstation|steam|xbox|nintendo|webook|ويبوك|تذاكر"),
+]
+
+
+def cat_hint(merchant, text=""):
+    for cat, pat in CAT_HINTS:
+        if re.search(pat, merchant or "", re.I):
+            return cat
+    if not merchant:   # بدون اسم متجر: ندوّر في نص الرسالة كلها
+        for cat, pat in CAT_HINTS:
+            if re.search(pat, text or "", re.I):
+                return cat
+    return "ثاني"
+
+
+def spend_guess(m):
+    """لو ما فيه موديل: نطلّع المبلغ والمتجر بالتقريب."""
+    t = m["text"]
+    typ = ("declined" if re.search(r"مرفوض|declined", t, re.I) else
+           "refund" if re.search(r"استرداد|refund|reversal|مسترد", t, re.I) else
+           "transfer_in" if re.search(r"حوالة واردة|incoming transfer|إيداع|deposit|credited", t, re.I) else
+           "transfer_out" if re.search(r"حوالة|transfer", t, re.I) else
+           "withdrawal" if re.search(r"سحب|withdraw|ATM|صراف", t, re.I) else
+           "bill" if re.search(r"سداد|فاتورة|bill", t, re.I) else
+           "purchase" if re.search(r"شراء|purchase|POS|مدى|mada|apple pay", t, re.I) else "other")
+    a = AMOUNT_RE.search(t)
+    n = re.search(r"\d[\d,]*(?:\.\d{1,2})?", a.group(0)) if a else None
+    amt = _num(n.group(0)) if n else 0
+    cur = "SAR"
+    if a:
+        for c in FX:
+            if c in a.group(0).upper():
+                cur = c
+        if "$" in a.group(0):
+            cur = "USD"
+    mer = re.search(r"(?:لدى|من|في|\bat|merchant|\bIn)\s*:?\s+([^\n:*]{2,40})", t, re.I)
+    merchant = ""
+    if mer:
+        merchant = re.split(r"\s+(?:was|on|card|using|with|for|بطاقة|بتاريخ|في|عبر)\b|\s+\d|[،,.]", mer.group(1).strip(), maxsplit=1, flags=re.I)[0]
+        merchant = " ".join(merchant.split()[:3])
+    card = re.search(r"(?:ending(?: in)?|تنتهي ب|\*|x{2,}|•+|بطاقة[^\d\n]{0,12})\s*(\d{4})\b", t, re.I)
+    return {"type": typ, "amount": amt, "currency": cur, "merchant": merchant[:40],
+            "card": card.group(1) if card else "", "category": cat_hint(merchant, t)}
+
+
+SPEND_PROMPT = """Extract bank card transactions from these Saudi bank SMS/emails (Arabic or English).
+For EACH message return one object: {"i": index, "type": one of ["purchase","refund","withdrawal","bill","transfer_out","transfer_in","card_payment","declined","otp","other"],
+"amount": number (the transaction amount), "currency": "SAR"|"USD"|..., "amount_sar": number or null (if the message also shows the SAR amount),
+"merchant": short clean merchant name (e.g. "جاهز", "Netflix", "Panda") or "", "card": last 4 digits or "",
+"category": one of %s}
+Rules: credit card bill payment = card_payment. Salary/incoming = transfer_in. A declined or failed operation = declined.
+Return JSON: {"items": [ ... ]} with exactly one item per message.
+
+Messages:
+%s"""
+
+
+def spend_parse(msgs, model):
+    out = {}
+    cands = []
+    for m in msgs:
+        if OTP_RE.search(m["text"]) and not re.search(r"شراء|purchase", m["text"], re.I):
+            continue
+        if not AMOUNT_RE.search(m["text"]) or not BUY_RE.search(m["text"]):
+            continue
+        cands.append(m)
+    for k in range(0, len(cands), 12):
+        batch = cands[k:k + 12]
+        items = {}
+        if model:
+            try:
+                r = ask_json(model, SPEND_PROMPT % (json.dumps(SPEND_CATS, ensure_ascii=False),
+                                                    "\n\n".join("[%d] (%s) %s" % (i, m["bank_name"], m["text"][:450]) for i, m in enumerate(batch))),
+                             timeout=240)
+                items = {int(x.get("i", -1)): x for x in (r.get("items") or []) if isinstance(x, dict)}
+            except Exception as e:
+                sys.stderr.write("spend parse: %s\n" % e)
+        for i, m in enumerate(batch):
+            x = items.get(i) or spend_guess(m)
+            typ = str(x.get("type", "other"))
+            amt = _num(x.get("amount"))
+            if typ in ("otp", "other", "declined", "transfer_in", "card_payment") or amt <= 0:
+                continue
+            cur = str(x.get("currency") or "SAR").upper()[:3]
+            sar = _num(x.get("amount_sar")) if x.get("amount_sar") not in (None, "") else 0
+            approx = False
+            if cur != "SAR" and not sar:
+                sar, approx = round(amt * FX.get(cur, 1.0), 2), True
+            cat = x.get("category") if x.get("category") in SPEND_CATS else "ثاني"
+            if cat == "ثاني":
+                cat = cat_hint(str(x.get("merchant") or ""), m["text"])
+            out[m["id"]] = {"id": m["id"], "at": m["at"], "type": typ, "amount": round(amt, 2), "currency": cur,
+                            "sar": round(sar if cur != "SAR" else amt, 2), "approx": approx,
+                            "merchant": _norm(str(x.get("merchant") or ""))[:40], "card": re.sub(r"\D", "", str(x.get("card") or ""))[-4:],
+                            "category": cat, "bank": m["bank"], "bank_name": m["bank_name"], "src": m["src"],
+                            "subject": m.get("subject", "")[:120], "text": m["text"][:300]}
+    return out
+
+
+def _dupe(tx, all_tx):
+    for y in all_tx.values():
+        if y["id"] != tx["id"] and abs(y["at"] - tx["at"]) < 900 and abs(y["sar"] - tx["sar"]) < 0.01 and \
+                (not tx["card"] or not y["card"] or y["card"] == tx["card"]):
+            return True
+    return False
+
+
+def spend_tick(uid, force=False):
+    """يقرأ الجديد ويحدّث spend.json، ويرسل التنبيهات."""
+    if not _SPEND_LOCK.acquire(blocking=False):
+        return
+    try:
+        _spend_tick(uid, force)
+    finally:
+        _SPEND_LOCK.release()
+
+
+def _spend_tick(uid, force):
+    u = find_user_by_id(uid)
+    if not u or u.get("role") != "owner":
+        return
+    d = spend_load(uid)
+    st = d["settings"]
+    if not st["enabled"]:
+        return
+    now = time.time()
+    first = not d["tx"] and not d["sms_row"] and not d["mail_at"]
+    # أول مرة: من بداية الشهر اللي فات (عشان المقارنة)
+    month0 = datetime.date.today().replace(day=1)
+    since = time.mktime((month0 - datetime.timedelta(days=1)).replace(day=1).timetuple()) if first else now - 40 * 86400
+    msgs = []
+    status = d["status"]
+    if st["sms"]:
+        try:
+            got, last = sms_fetch(d["sms_row"], since, st.get("extra_senders") or [])
+            d["sms_row"] = last
+            msgs += got
+            status["sms"] = {"ok": True, "at": int(now), "found": status.get("sms", {}).get("found", 0) + len(got)}
+        except MailError as e:
+            status["sms"] = {"ok": False, "error": str(e), "at": int(now)}
+        except Exception as e:
+            status["sms"] = {"ok": False, "error": "ما قدرت أقرأ الرسائل: %s" % str(e)[:120], "at": int(now)}
+    if st["mail"]:
+        try:
+            win = (now - since) if first else max(now - d["mail_at"], 3600) + 900
+            got = spend_mail_fetch(win)
+            known = set(d["tx"]) | set(d.get("seen_mail", []))
+            got = [m for m in got if m["id"] not in known]
+            d["seen_mail"] = (d.get("seen_mail", []) + [m["id"] for m in got])[-3000:]
+            d["mail_at"] = int(now)
+            msgs += got
+            status["mail"] = {"ok": True, "at": int(now)}
+        except MailError as e:
+            status["mail"] = {"ok": False, "error": str(e), "at": int(now)}
+        except Exception as e:
+            status["mail"] = {"ok": False, "error": "ما قدرت أقرأ الإيميل: %s" % str(e)[:120], "at": int(now)}
+    model = pick_local_model(u.get("last_model", ""))
+    status["model"] = bool(model)
+    new = spend_parse(msgs, model) if msgs else {}
+    added = []
+    for k, tx in sorted(new.items(), key=lambda kv: kv[1]["at"]):
+        if k in d["tx"] or _dupe(tx, d["tx"]):
+            continue
+        d["tx"][k] = tx
+        added.append(tx)
+        if tx["card"]:
+            ck = "%s-%s" % (tx["bank"], tx["card"])
+            d["cards"].setdefault(ck, {"bank": tx["bank"], "bank_name": tx["bank_name"], "card": tx["card"], "include": True,
+                                       "src": tx["src"]})
+    # نخلي آخر 13 شهر بس
+    cutoff = now - 400 * 86400
+    d["tx"] = {k: v for k, v in d["tx"].items() if v["at"] >= cutoff}
+    status["last"] = int(now)
+    # التنبيهات (مو أول مرة، عشان ما تجيك عشرات)
+    if not first:
+        for tx in added:
+            if not spend_counted(d, tx):
+                continue
+            if st["big"] and tx["sar"] >= st["big"] and now - tx["at"] < 6 * 3600:
+                send_push(uid, "عملية بـ %s ريال" % _money(tx["sar"]), "%s · %s" % (tx["merchant"] or tx["bank_name"], tx["bank_name"]),
+                          {"open": "spend"})
+            if st["subs"] and tx["category"] == "اشتراكات" and tx["merchant"]:
+                old = [y for y in d["tx"].values() if y["id"] != tx["id"] and y["merchant"] == tx["merchant"]
+                       and tx["at"] - 70 * 86400 < y["at"] < tx["at"]]
+                if not old:
+                    send_push(uid, "اشتراك جديد", "%s بـ %s ريال" % (tx["merchant"], _money(tx["sar"])), {"open": "spend"})
+                elif tx["sar"] > max(y["sar"] for y in old) + 0.5:
+                    send_push(uid, "اشتراك زاد سعره", "%s صار %s ريال" % (tx["merchant"], _money(tx["sar"])), {"open": "spend"})
+        s = spend_summary(d)
+        mk = s["month"]
+        if st["budget"]:
+            for lvl in (80, 100):
+                key = "budget-%s-%d" % (mk, lvl)
+                if s["total"] >= st["budget"] * lvl / 100 and key not in d["sent"]:
+                    d["sent"][key] = int(now)
+                    send_push(uid, "وصلت %d٪ من ميزانية الشهر" % lvl,
+                              "صرفت %s من %s ريال" % (_money(s["total"]), _money(st["budget"])), {"open": "spend"})
+        dt = datetime.datetime.now()
+        wk = "week-%s" % dt.strftime("%G-%V")
+        if st["weekly"] and dt.weekday() == 4 and dt.hour >= 20 and wk not in d["sent"]:
+            d["sent"][wk] = int(now)
+            week = sum(t["sar"] * (-1 if t["type"] == "refund" else 1) for t in d["tx"].values()
+                       if spend_counted(d, t) and t["at"] >= now - 7 * 86400)
+            send_push(uid, "مصروف الأسبوع", "صرفت %s ريال هالأسبوع، والشهر %s%s" % (
+                _money(week), _money(s["total"]), (" من %s" % _money(st["budget"])) if st["budget"] else ""), {"open": "spend"})
+        d["sent"] = {k: v for k, v in d["sent"].items() if now - v < 60 * 86400}
+    save(spend_file(uid), d)
+
+
+def _money(v):
+    v = float(v or 0)
+    return ("{:,.0f}" if v >= 100 or v == int(v) else "{:,.2f}").format(v)
+
+
+def spend_counted(d, tx):
+    if tx["type"] not in SPEND_COUNTED + ("refund",) or tx.get("excluded"):
+        return False
+    c = d["cards"].get("%s-%s" % (tx["bank"], tx["card"])) if tx["card"] else None
+    return not c or c.get("include", True)
+
+
+def spend_summary(d, month=None):
+    today = datetime.date.today()
+    if month:
+        y, m = [int(x) for x in month.split("-")]
+        start = datetime.date(y, m, 1)
+    else:
+        start = today.replace(day=1)
+    nxt = (start + datetime.timedelta(days=32)).replace(day=1)
+    current = start == today.replace(day=1)
+    end = today + datetime.timedelta(days=1) if current else nxt
+    days = (end - start).days
+    prev0 = (start - datetime.timedelta(days=1)).replace(day=1)
+    prev_end = prev0 + datetime.timedelta(days=days) if current else start
+    ts = lambda dd: time.mktime(dd.timetuple())
+
+    def window(a, b):
+        return [t for t in d["tx"].values() if ts(a) <= t["at"] < ts(b) and spend_counted(d, t)]
+    cur, prev = window(start, end), window(prev0, min(prev_end, start))
+    val = lambda t: -t["sar"] if t["type"] == "refund" else t["sar"]
+    total = round(sum(val(t) for t in cur), 2)
+    ptotal = round(sum(val(t) for t in prev), 2)
+    cats, mers, cards = {}, {}, {}
+    for t in cur:
+        cats[t["category"]] = cats.get(t["category"], 0) + val(t)
+        if t["merchant"]:
+            mk = t["merchant"]
+            x = mers.setdefault(mk, {"name": mk, "amount": 0, "count": 0, "bank": t["bank_name"]})
+            x["amount"] += val(t)
+            x["count"] += 1
+        ck = "%s ••%s" % (t["bank_name"], t["card"]) if t["card"] else t["bank_name"]
+        cards[ck] = cards.get(ck, 0) + val(t)
+    budget = d["settings"].get("budget") or 0
+    change = round((total - ptotal) / ptotal * 100) if ptotal > 50 else None
+    out = {"month": start.strftime("%Y-%m"), "current": current, "days": days, "days_left": (nxt - today).days - 1 if current else 0,
+           "total": total, "prev": ptotal, "change": change, "budget": budget,
+           "cats": [{"name": k, "amount": round(v, 2)} for k, v in sorted(cats.items(), key=lambda kv: -kv[1]) if v > 0],
+           "merchants": sorted(({**v, "amount": round(v["amount"], 2)} for v in mers.values()), key=lambda x: -x["amount"])[:8],
+           "cards": [{"name": k, "amount": round(v, 2)} for k, v in sorted(cards.items(), key=lambda kv: -kv[1])],
+           "count": len(cur),
+           "transfers": round(sum(t["sar"] for t in d["tx"].values() if t["type"] == "transfer_out" and ts(start) <= t["at"] < ts(end)), 2),
+           "approx": any(t.get("approx") for t in cur)}
+    warn = None
+    if current and budget and total > budget:
+        warn = "تجاوزت ميزانية الشهر بـ %s ريال." % _money(total - budget)
+    elif current and budget and today.day >= 5 and total / max(today.day, 1) * days > budget * 1.05:
+        warn = "بهالمعدل بتتجاوز الميزانية قبل آخر الشهر."
+    elif change is not None and change >= 15:
+        top = out["cats"][0]["name"] if out["cats"] else ""
+        warn = "صرفك أعلى من العادة بـ %d٪%s." % (change, ("، وأغلبه %s" % top) if top else "")
+    out["warn"] = warn
+    return out
+
+
+def spend_public_tx(d, t):
+    return {k: t.get(k) for k in ("id", "at", "type", "amount", "currency", "sar", "approx", "merchant", "card", "category",
+                                  "bank", "bank_name", "src", "subject")} | {"counted": spend_counted(d, t), "excluded": bool(t.get("excluded"))}
+
+
+def spend_context(u):
+    """للمحادثة: «كم صرفت هالشهر؟». البطاقة تنعرض فوق الرد، والموديل يكتب جملتين بس."""
+    d = spend_load(u["id"])
+    if not d["settings"]["enabled"] or not d["tx"]:
+        return None
+    s = spend_summary(d)
+    p = spend_summary(d, (datetime.date.today().replace(day=1) - datetime.timedelta(days=1)).strftime("%Y-%m"))
+    # المصادر: بنك لكل وحدة (الشارات باسم البنك)
+    banks = {}
+    for t in d["tx"].values():
+        if spend_counted(d, t) and t["at"] >= time.mktime(datetime.date.today().replace(day=1).timetuple()):
+            b = banks.setdefault(t["bank_name"], {"name": t["bank_name"], "src": t["src"], "count": 0, "amount": 0})
+            b["count"] += 1
+            b["amount"] += t["sar"]
+    sources = [{"title": b["name"], "kind": "bank",
+                "subject": "%d عملية هالشهر" % b["count"], "note": "المجموع %s ريال" % _money(b["amount"]),
+                "account": "رسايل SMS" if b["src"] == "sms" else "الإيميل"} for b in sorted(banks.values(), key=lambda x: -x["amount"])]
+    lines = ["الشهر الحالي (%s، %d يوم): المجموع %s ريال من %d عملية." % (s["month"], s["days"], _money(s["total"]), s["count"])]
+    if s["change"] is not None:
+        lines.append("نفس الفترة من الشهر اللي فات: %s ريال (%+d٪)." % (_money(s["prev"]), s["change"]))
+    if s["budget"]:
+        lines.append("الميزانية %s ريال، باقي %d يوم." % (_money(s["budget"]), s["days_left"]))
+    lines.append("التصنيفات: " + "، ".join("%s %s" % (c["name"], _money(c["amount"])) for c in s["cats"]))
+    lines.append("أكثر المتاجر: " + "، ".join("%s %s (%d مرة، %s)" % (m["name"], _money(m["amount"]), m["count"], m["bank"]) for m in s["merchants"][:6]))
+    lines.append("حسب البطاقة: " + "، ".join("%s %s" % (c["name"], _money(c["amount"])) for c in s["cards"]))
+    lines.append("الشهر اللي فات كامل (%s): %s ريال، أكثر شي %s." % (p["month"], _money(p["total"]), "، ".join(c["name"] for c in p["cats"][:3])))
+    if s["transfers"]:
+        lines.append("حوالات طالعة (ما تنحسب في المصروف): %s ريال." % _money(s["transfers"]))
+    subs = [t for t in d["tx"].values() if t["category"] == "اشتراكات" and t["at"] >= time.time() - 35 * 86400]
+    if subs:
+        lines.append("الاشتراكات آخر شهر: " + "، ".join("%s %s" % (t["merchant"] or "؟", _money(t["sar"])) for t in subs[:10]))
+    return {"summary": {k: s[k] for k in ("month", "days", "days_left", "total", "prev", "change", "budget", "cats", "warn", "count")},
+            "text": "\n".join(lines), "sources": sources}
+
+
+def spend_worker():
+    while True:
+        time.sleep(600)
+        for u in load(USERS, {"users": []})["users"]:
+            if u.get("role") != "owner":
+                continue
+            try:
+                spend_tick(u["id"])
+            except Exception as e:
+                sys.stderr.write("spend: %s\n" % e)
 
 
 # ── السفر والتشيك إن: متصفح مخفي في الماك (Playwright) يمشّيه Claude خطوة خطوة ──
@@ -7383,6 +7931,7 @@ def main():
         threading.Thread(target=email_quick_worker, daemon=True).start()
         threading.Thread(target=live_worker, daemon=True).start()
         threading.Thread(target=t17_worker, daemon=True).start()
+        threading.Thread(target=spend_worker, daemon=True).start()
         print("البوابة شغالة على %s:%d" % (host, port), flush=True)
         server.serve_forever()
 
