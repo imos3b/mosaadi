@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.31.1"
+VERSION = "1.32.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -38,6 +38,7 @@ import math
 import os
 import re
 import secrets
+import select
 import shlex
 import shutil
 import subprocess
@@ -421,6 +422,10 @@ class Gateway(BaseHTTPRequestHandler):
                 return self.backup_check_api(u)
             if path == "/gateway/skills":
                 return self.skills_api(u, method)
+            if path == "/gateway/travel":
+                return self.travel_api(u, method)
+            if path.startswith("/gateway/checkin"):
+                return self.checkin_api(u, method, path)
             if path == "/gateway/eta" and method == "POST":
                 return self.eta_api(u)
             if path == "/gateway/me/home" and method == "POST":
@@ -870,6 +875,115 @@ class Gateway(BaseHTTPRequestHandler):
         if "NO" not in out:
             return self.reply(200, {"exists": None, "error": "ما قدرت أوصل للسيرفر."})
         return self.reply(200, {"exists": False, "suggest": backup_path_suggest(sv, path)})
+
+    def travel_api(self, u, method):
+        if u["role"] != "owner":
+            return self.error(403, "للمالك بس.")
+        d = travel_load()
+        if method == "POST":
+            req = json.loads(self.body() or b"{}")
+            act = req.get("action")
+            if act == "save":
+                for a in req.get("airlines") or []:
+                    if isinstance(a, dict) and a.get("code") in AIRLINES:
+                        d["airlines"][a["code"]] = {"member": re.sub(r"[^A-Za-z0-9]", "", str(a.get("member", "")))[:20]}
+                if req.get("seat") in ("window", "aisle", "keep"):
+                    d["seat"] = req["seat"]
+                if "auto" in req:
+                    d["auto"] = bool(req["auto"])
+                if isinstance(req.get("contact"), dict):
+                    c = req["contact"]
+                    d["contact"] = {"email": str(c.get("email", ""))[:80].strip(), "phone": re.sub(r"[^0-9+]", "", str(c.get("phone", "")))[:16]}
+            elif act == "passenger":
+                p = req.get("passenger") or {}
+                old = next((x for x in d["passengers"] if x["id"] == p.get("id")), None)
+                x = clean_passenger(p, old)
+                if not x["first"] or not x["last"]:
+                    return self.error(400, "اكتب الاسم الأول والعائلة مثل الجواز.")
+                if old:
+                    d["passengers"] = [x if y["id"] == old["id"] else y for y in d["passengers"]]
+                elif len(d["passengers"]) < 9:
+                    d["passengers"].append(x)
+            elif act == "passenger_delete":
+                d["passengers"] = [x for x in d["passengers"] if x["id"] != req.get("id")]
+            elif act == "passenger_primary":
+                d["passengers"].sort(key=lambda x: x["id"] != req.get("id"))
+            else:
+                return self.error(400, "طلب غلط.")
+            save(TRAVEL_FILE, d)
+        return self.reply(200, dict(travel_public(d), flights=travel_flights(u["id"]), jobs=checkin_recent(),
+                                    ready=os.path.exists(BROWSER_PY), has_key=bool(u.get("claude_key") or shared_claude_key())))
+
+    def checkin_api(self, u, method, path):
+        if u["role"] != "owner":
+            return self.error(403, "للمالك بس.")
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        if path == "/gateway/checkin/file" and method == "GET":
+            jid, name = q.get("id", [""])[0], q.get("name", [""])[0]
+            if not re.match(r"^[a-f0-9]{8,16}$", jid) or not re.match(r"^(step-\d{1,3}\.jpg|boarding\.(jpg|pdf|pkpass))$", name):
+                return self.error(400, "ملف غلط.")
+            fp = os.path.join(checkin_dir(jid), name)
+            if not os.path.exists(fp):
+                return self.error(404, "الملف مو موجود.")
+            with open(fp, "rb") as f:
+                data = f.read()
+            ctype = {"jpg": "image/jpeg", "pdf": "application/pdf", "pkpass": "application/vnd.apple.pkpass"}[name.rsplit(".", 1)[1]]
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if method == "GET":
+            jid = q.get("id", [""])[0]
+            if not jid:
+                return self.reply(200, {"jobs": checkin_recent()})
+            j = checkin_get(jid)
+            return self.reply(200, checkin_public(j)) if j else self.error(404, "ما لقيته.")
+        if method != "POST":
+            return self.error(405, "طلب غلط.")
+        req = json.loads(self.body() or b"{}")
+        act = req.get("action")
+        if act == "start":
+            seat = req.get("seat") if req.get("seat") in ("window", "aisle", "keep") else "window"
+            d = travel_load()
+            pax = [x for x in (req.get("passengers") or []) if isinstance(x, str)][:9] or [p["id"] for p in d["passengers"][:1]]
+            booking, title = None, ""
+            airline = str(req.get("airline", "")).upper()
+            pnr = re.sub(r"[^A-Z0-9]", "", str(req.get("pnr", "")).upper())
+            if req.get("booking"):
+                b = next((x for x in load(_mem_file(u["id"], "bookings"), []) if x.get("id") == req["booking"]), None)
+                if not b:
+                    return self.error(404, "ما لقيت الرحلة.")
+                booking, title = b["id"], b.get("title", "")
+                airline = airline_of(b.get("flight")) or airline
+                pnr = pnr or re.sub(r"[^A-Z0-9]", "", str(b.get("ref", "")).upper())
+            if airline not in AIRLINES:
+                return self.error(400, "الشركة هذي مو مدعومة للحين.")
+            if not PNR_RE.match(pnr):
+                return self.error(400, "رقم الحجز غلط. ستة حروف وأرقام مثل AB12CD.")
+            last = re.sub(r"[^A-Za-z \-]", "", str(req.get("last", ""))).strip().upper()[:30]
+            try:
+                job = checkin_start(u["id"], airline, pnr, last, seat, pax, booking=booking, title=title)
+            except ValueError as e:
+                return self.error(400, str(e))
+            return self.reply(200, checkin_public(job))
+        with CHECKIN_LOCK:
+            job = CHECKIN_JOBS.get(str(req.get("id", "")))
+        if not job:
+            return self.error(404, "التشيك إن هذا خلص أو مو موجود.")
+        if act == "stop":
+            job["stop"] = True
+            job["event"].set()
+        elif act in ("otp", "answer"):
+            ans = str(req.get("code" if act == "otp" else "answer", "")).strip()[:60]
+            if not ans:
+                return self.error(400, "اكتب الرد.")
+            job["answer"] = ans
+            job["event"].set()
+        else:
+            return self.error(400, "طلب غلط.")
+        return self.reply(200, checkin_public(job))
 
     def skills_api(self, u, method):
         owner = u["role"] == "owner"
@@ -5694,6 +5808,671 @@ def email_extras(uid, t, emails, model, force=False):
     return lines, items, news
 
 
+# ── السفر والتشيك إن: متصفح مخفي في الماك (Playwright) يمشّيه Claude خطوة خطوة ──
+# - للمالك بس. بيانات الجوازات في travel.json (600) على الماك، وما ترجع للتطبيق إلا مخفية.
+# - الموديل ما يشوف رقم الجواز: يكتب {{p1_passport_number}} والبوابة تبدّلها وقت الكتابة.
+# - الدفع مقفول: أي زر دفع أو خانة بطاقة يوقف، والموديل يسألك. ما يدفع أبداً.
+TRAVEL_FILE = os.path.join(HOME, "travel.json")
+CHECKIN_DIR = os.path.join(HOME, "checkin")
+BROWSER_PY = os.path.expanduser("~/Library/Application Support/Mosaadi-Browser/venv/bin/python")
+AIRLINES = {
+    "SV": {"name": "الخطوط السعودية", "url": "https://www.saudia.com/", "domains": ("saudia.com",), "open_h": 48},
+    "RX": {"name": "طيران الرياض", "url": "https://www.riyadhair.com/", "domains": ("riyadhair.com",), "open_h": 24},
+    "QR": {"name": "القطرية", "url": "https://www.qatarairways.com/", "domains": ("qatarairways.com",), "open_h": 48},
+}
+CHECKIN_MODEL = "claude-sonnet-5-5"
+CHECKIN_JOBS = {}
+CHECKIN_LOCK = threading.Lock()
+CHECKIN_MAX_STEPS = 70
+CHECKIN_MAX_SEC = 25 * 60
+CHECKIN_WAIT = 15 * 60          # كم ينتظر الرمز أو جوابك
+PAX_FIELDS = ("first", "last", "passport", "expiry", "nationality", "dob", "gender")
+PNR_RE = re.compile(r"^[A-Z0-9]{5,8}$|^\d{13,14}$")
+
+BROWSER_SCRIPT = r'''
+import sys, os, json, base64, re
+from playwright.sync_api import sync_playwright
+OUT = sys.argv[1]
+PAY = re.compile(r"(\bpay\b|pay now|purchase|\bbuy\b|checkout|proceed to payment|place order|complete payment|ادفع|الدفع|شراء|اشتر)", re.I)
+CARD = re.compile(r"(cc-|card|cvv|cvc|csc|expir|cardholder|iban|بطاقة)", re.I)
+MARK = r"""() => {
+  document.querySelectorAll('[data-mos-id]').forEach(e => e.removeAttribute('data-mos-id'));
+  document.querySelectorAll('.__mos_lbl').forEach(e => e.remove());
+  const sel = 'a,button,input,select,textarea,label,summary,[role=button],[role=link],[role=option],[role=radio],[role=checkbox],[role=tab],[role=menuitem],[role=combobox],[role=switch],[onclick],[tabindex]:not([tabindex="-1"])';
+  const out = []; let n = 0;
+  for (const e of document.querySelectorAll(sel)) {
+    const r = e.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4 || r.bottom < 0 || r.right < 0 || r.top > innerHeight || r.left > innerWidth) continue;
+    const st = getComputedStyle(e);
+    if (st.visibility === 'hidden' || st.display === 'none' || +st.opacity === 0) continue;
+    const cx = Math.min(Math.max(r.left + r.width / 2, 0), innerWidth - 1), cy = Math.min(Math.max(r.top + r.height / 2, 0), innerHeight - 1);
+    const top = document.elementFromPoint(cx, cy);
+    if (top && !(e === top || e.contains(top) || top.contains(e)) && e.tagName !== 'INPUT') continue;
+    if (n >= 160) break;
+    n++; e.setAttribute('data-mos-id', String(n));
+    const t = (e.getAttribute('aria-label') || e.innerText || e.placeholder || e.title || e.getAttribute('alt') || '').replace(/\s+/g, ' ').trim().slice(0, 70);
+    const o = {id: n, tag: e.tagName.toLowerCase() + (e.type ? ':' + e.type : '') + (e.getAttribute('role') ? '[' + e.getAttribute('role') + ']' : ''), text: t, x: Math.round(cx), y: Math.round(cy)};
+    if (e.checked || e.getAttribute('aria-checked') === 'true' || e.getAttribute('aria-selected') === 'true') o.selected = true;
+    if (e.disabled || e.getAttribute('aria-disabled') === 'true') o.disabled = true;
+    if (e.tagName === 'INPUT' || e.tagName === 'TEXTAREA') o.value = e.type === 'password' ? '***' : (e.value || '').slice(0, 40);
+    if (e.tagName === 'SELECT') o.value = (e.options[e.selectedIndex] || {}).text || '';
+    out.push(o);
+    const l = document.createElement('div'); l.className = '__mos_lbl'; l.textContent = n;
+    l.style.cssText = 'position:fixed;left:' + Math.max(r.left, 0) + 'px;top:' + Math.max(r.top - 13, 0) + 'px;background:#d1123f;color:#fff;font:bold 11px/13px monospace;padding:0 3px;z-index:2147483647;pointer-events:none;border-radius:3px';
+    document.documentElement.appendChild(l);
+  }
+  return out;
+}"""
+UNMARK = "() => document.querySelectorAll('.__mos_lbl').forEach(e => e.remove())"
+ATTRS = "e => [e.getAttribute('autocomplete'), e.name, e.id, e.placeholder, e.getAttribute('aria-label')].join(' ')"
+TEXT = "e => (e.innerText || e.value || e.getAttribute('aria-label') || '').slice(0, 120)"
+
+def main():
+    pw = sync_playwright().start()
+    br = pw.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"])
+    ctx = br.new_context(viewport={"width": 1280, "height": 900}, locale="en-US", timezone_id="Asia/Riyadh", accept_downloads=True,
+                         user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+    st = {"page": None, "dl": []}
+    def save_dl(d):
+        name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(d.suggested_filename or "file"))[:60] or "file"
+        p = os.path.join(OUT, "dl-" + name)
+        try:
+            d.save_as(p); st["dl"].append(p)
+        except Exception:
+            pass
+    def hook(p):
+        p.on("download", save_dl); st["page"] = p
+    ctx.on("page", hook)
+    hook(ctx.new_page())
+    def settle(pg):
+        try:
+            pg.wait_for_load_state("domcontentloaded", timeout=15000)
+            pg.wait_for_load_state("networkidle", timeout=5000)
+        except Exception:
+            pass
+        pg.wait_for_timeout(700)
+    def target(pg, c):
+        return pg.locator('[data-mos-id="%d"]' % int(c["id"])).first if c.get("id") else None
+    for line in sys.stdin:
+        try:
+            c = json.loads(line)
+        except ValueError:
+            continue
+        pg = st["page"]
+        try:
+            op = c.get("op")
+            if op == "goto":
+                pg.goto(c["url"], wait_until="domcontentloaded", timeout=45000); res = {"ok": True}
+            elif op == "state":
+                settle(pg)
+                clean = os.path.join(OUT, c["file"])
+                pg.screenshot(path=clean, type="jpeg", quality=70)
+                els = pg.evaluate(MARK)
+                shot = base64.b64encode(pg.screenshot(type="jpeg", quality=55)).decode()
+                pg.evaluate(UNMARK)
+                res = {"url": pg.url, "title": pg.title()[:120], "elements": els, "shot": shot, "downloads": st["dl"]}
+            elif op == "click":
+                t = target(pg, c)
+                if t is not None:
+                    label = t.evaluate(TEXT)
+                else:
+                    label = pg.evaluate("([x, y]) => { const e = document.elementFromPoint(x, y); return e ? (e.innerText || e.value || e.getAttribute('aria-label') || '').slice(0, 120) : '' }", [c["x"], c["y"]])
+                if PAY.search(label or ""):
+                    res = {"error": "blocked_pay", "label": label}
+                else:
+                    if t is not None:
+                        t.click(timeout=8000)
+                    else:
+                        pg.mouse.click(c["x"], c["y"])
+                    res = {"ok": True}
+            elif op == "type":
+                t = target(pg, c)
+                attrs = t.evaluate(ATTRS) if t is not None else pg.evaluate("() => { const e = document.activeElement; return e ? [e.getAttribute('autocomplete'), e.name, e.id, e.placeholder, e.getAttribute('aria-label')].join(' ') : '' }")
+                if CARD.search(attrs or ""):
+                    res = {"error": "blocked_card"}
+                else:
+                    if t is not None:
+                        t.click(timeout=8000)
+                        try:
+                            t.fill(c["text"], timeout=5000)
+                        except Exception:
+                            pg.keyboard.press("Meta+A"); pg.keyboard.type(c["text"], delay=40)
+                    else:
+                        pg.keyboard.type(c["text"], delay=40)
+                    if c.get("enter"):
+                        pg.keyboard.press("Enter")
+                    res = {"ok": True}
+            elif op == "select":
+                target(pg, c).select_option(label=c["option"], timeout=8000); res = {"ok": True}
+            elif op == "key":
+                pg.keyboard.press(c["key"]); res = {"ok": True}
+            elif op == "scroll":
+                pg.mouse.wheel(0, int(c.get("dy", 600))); res = {"ok": True}
+            elif op == "wait":
+                pg.wait_for_timeout(int(min(float(c.get("s", 2)), 10) * 1000)); res = {"ok": True}
+            elif op == "back":
+                pg.go_back(timeout=20000); res = {"ok": True}
+            elif op == "pdf":
+                p = os.path.join(OUT, "page.pdf")
+                pg.emulate_media(media="screen")
+                pg.pdf(path=p, print_background=True, width="1280px"); res = {"ok": True, "path": p}
+            elif op == "close":
+                res = {"ok": True}
+            else:
+                res = {"error": "unknown op"}
+        except Exception as e:
+            res = {"error": str(e).splitlines()[0][:300]}
+        sys.stdout.write(json.dumps(res) + "\n"); sys.stdout.flush()
+        if c.get("op") == "close":
+            break
+    try:
+        br.close(); pw.stop()
+    except Exception:
+        pass
+main()
+'''
+
+
+class CheckinStop(Exception):
+    pass
+
+
+class Browser:
+    def __init__(self, out):
+        self.log = open(os.path.join(out, "browser.log"), "w")
+        self.p = subprocess.Popen([BROWSER_PY, "-I", "-c", BROWSER_SCRIPT, out], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1)
+
+    def cmd(self, op, timeout=90, **kw):
+        if self.p.poll() is not None:
+            raise RuntimeError("المتصفح قفل")
+        self.p.stdin.write(json.dumps(dict(kw, op=op)) + "\n")
+        self.p.stdin.flush()
+        r, _, _ = select.select([self.p.stdout], [], [], timeout)
+        if not r:
+            raise RuntimeError("المتصفح ما رد")
+        line = self.p.stdout.readline()
+        if not line:
+            raise RuntimeError("المتصفح قفل")
+        return json.loads(line)
+
+    def close(self):
+        try:
+            self.cmd("close", timeout=10)
+        except Exception:
+            pass
+        try:
+            self.p.kill()
+        except Exception:
+            pass
+        self.log.close()
+
+
+def travel_load():
+    d = load(TRAVEL_FILE, {})
+    d.setdefault("airlines", {})
+    for k in AIRLINES:
+        d["airlines"].setdefault(k, {"member": ""})
+    d.setdefault("passengers", [])
+    d.setdefault("contact", {"email": "", "phone": ""})
+    d.setdefault("seat", "window")
+    d.setdefault("auto", False)
+    return d
+
+
+def travel_public(d):
+    pax = []
+    for p in d["passengers"]:
+        x = {k: p.get(k, "") for k in ("id", "label", "first", "last", "expiry", "nationality", "dob", "gender")}
+        pp = p.get("passport", "")
+        x["passport"] = ("•••" + pp[-3:]) if pp else ""
+        pax.append(x)
+    return {"airlines": [{"code": k, "name": v["name"], "member": d["airlines"][k].get("member", ""), "open_h": v["open_h"]}
+                         for k, v in AIRLINES.items()],
+            "passengers": pax, "contact": d["contact"], "seat": d["seat"], "auto": d["auto"]}
+
+
+def clean_passenger(p, old=None):
+    old = old or {}
+    x = {"id": old.get("id") or secrets.token_hex(4)}
+    x["label"] = _norm(str(p.get("label", old.get("label", ""))))[:30]
+    for k in PAX_FIELDS:
+        v = p.get(k)
+        if k == "passport" and not v:
+            v = old.get("passport", "")   # فاضي = خله زي ما هو
+        x[k] = re.sub(r"\s+", " ", str(v if v is not None else old.get(k, ""))).strip()[:40]
+    x["passport"] = re.sub(r"[^A-Za-z0-9]", "", x["passport"]).upper()[:12]
+    x["first"], x["last"] = x["first"].upper(), x["last"].upper()
+    for k in ("expiry", "dob"):
+        if x[k] and not re.match(r"^\d{4}-\d{2}-\d{2}$", x[k]):
+            x[k] = ""
+    x["gender"] = x["gender"].upper()[:1] if x["gender"].upper()[:1] in ("M", "F") else ""
+    if not x["label"]:
+        x["label"] = (x["first"].title() or "راكب")[:30]
+    return x
+
+
+def airline_of(flight):
+    code = re.sub(r"[^A-Z0-9]", "", str(flight or "").upper())[:2]
+    return code if code in AIRLINES else ""
+
+
+def checkin_dir(jid):
+    return os.path.join(CHECKIN_DIR, re.sub(r"[^a-f0-9]", "", jid))
+
+
+def checkin_save(job):
+    x = {k: v for k, v in job.items() if k not in ("event", "answer", "vars", "key")}
+    try:
+        save(os.path.join(checkin_dir(job["id"]), "job.json"), x)
+    except OSError:
+        pass
+
+
+def checkin_public(job):
+    files = []
+    d = checkin_dir(job["id"])
+    for n in ("boarding.pdf", "boarding.pkpass"):
+        if os.path.exists(os.path.join(d, n)):
+            files.append(n)
+    return {k: job.get(k) for k in ("id", "airline", "airline_name", "title", "pnr", "seat", "status", "steps", "question",
+                                    "result", "error", "started", "finished", "booking")} | {"files": files}
+
+
+def checkin_get(jid):
+    with CHECKIN_LOCK:
+        j = CHECKIN_JOBS.get(jid)
+    if j:
+        return j
+    j = load(os.path.join(checkin_dir(jid), "job.json"), None) if re.match(r"^[a-f0-9]{8,16}$", jid or "") else None
+    if j and j.get("status") in ("running", "need_otp", "need_input"):
+        j.update(status="failed", error="البوابة رجعت تشتغل وهو في النص", question=None)
+    return j
+
+
+def checkin_recent(n=8):
+    out = []
+    try:
+        names = sorted(os.listdir(CHECKIN_DIR), key=lambda x: -os.path.getmtime(os.path.join(CHECKIN_DIR, x)))[:n]
+    except OSError:
+        names = []
+    for name in names:
+        j = checkin_get(name)
+        if j:
+            out.append(checkin_public(j))
+    return out
+
+
+def checkin_cleanup():
+    try:
+        for name in os.listdir(CHECKIN_DIR):
+            p = os.path.join(CHECKIN_DIR, name)
+            if time.time() - os.path.getmtime(p) > 30 * 86400 and name not in CHECKIN_JOBS:
+                shutil.rmtree(p, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def claude_messages(key, body, timeout=180):
+    url = load(CONFIG, {}).get("claude_api", CLAUDE_API).rstrip("/") + "/v1/messages"
+    for attempt in range(3):
+        req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                     headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            try:
+                msg = json.loads(e.read()).get("error", {}).get("message", "")
+            except Exception:
+                msg = ""
+            if e.code in (429, 500, 502, 503, 529) and attempt < 2:
+                time.sleep(15 * (attempt + 1))
+                continue
+            raise RuntimeError("Claude رفض (%s) %s" % (e.code, msg[:160]))
+
+
+CHECKIN_TOOLS = [
+    {"name": "click", "description": "Click an element by its red label number, or at x,y (CSS pixels of the screenshot) when it has no label (seat maps).",
+     "input_schema": {"type": "object", "properties": {"id": {"type": "integer"}, "x": {"type": "integer"}, "y": {"type": "integer"},
+                                                       "note": {"type": "string"}}, "required": ["note"]}},
+    {"name": "type", "description": "Type into an input (by label number, or the focused one). Use {{variable}} placeholders for traveller data, never invent values.",
+     "input_schema": {"type": "object", "properties": {"id": {"type": "integer"}, "text": {"type": "string"}, "enter": {"type": "boolean"},
+                                                       "note": {"type": "string"}}, "required": ["text", "note"]}},
+    {"name": "select", "description": "Choose an option of a native <select> by its visible text.",
+     "input_schema": {"type": "object", "properties": {"id": {"type": "integer"}, "option": {"type": "string"}, "note": {"type": "string"}},
+                      "required": ["id", "option", "note"]}},
+    {"name": "key", "description": "Press a key: Enter, Tab, Escape, ArrowDown, ArrowUp, Backspace.",
+     "input_schema": {"type": "object", "properties": {"key": {"type": "string"}, "note": {"type": "string"}}, "required": ["key", "note"]}},
+    {"name": "scroll", "description": "Scroll the page. dy positive = down.",
+     "input_schema": {"type": "object", "properties": {"dy": {"type": "integer"}, "note": {"type": "string"}}, "required": ["dy", "note"]}},
+    {"name": "wait", "description": "Wait up to 10 seconds for the page.",
+     "input_schema": {"type": "object", "properties": {"seconds": {"type": "number"}, "note": {"type": "string"}}, "required": ["seconds", "note"]}},
+    {"name": "goto", "description": "Open a URL on the airline's own website only.",
+     "input_schema": {"type": "object", "properties": {"url": {"type": "string"}, "note": {"type": "string"}}, "required": ["url", "note"]}},
+    {"name": "back", "description": "Browser back.", "input_schema": {"type": "object", "properties": {"note": {"type": "string"}}, "required": ["note"]}},
+    {"name": "ask_otp", "description": "The site sent a verification code to the traveller (SMS/email). Ask the user for it; then type {{otp}}.",
+     "input_schema": {"type": "object", "properties": {"prompt": {"type": "string"}}, "required": ["prompt"]}},
+    {"name": "ask_user", "description": "Ask the user to decide (paid seat, extra fee, missing data, unclear choice). Short Saudi Arabic question with 2-3 options.",
+     "input_schema": {"type": "object", "properties": {"question": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}},
+                      "required": ["question", "options"]}},
+    {"name": "finish", "description": "Check-in is complete and the boarding pass is shown or downloaded.",
+     "input_schema": {"type": "object", "properties": {
+         "summary": {"type": "string"}, "seat": {"type": "string"}, "seat_type": {"type": "string", "enum": ["window", "aisle", "middle", ""]},
+         "flight": {"type": "string"}, "origin": {"type": "string"}, "destination": {"type": "string"}, "date": {"type": "string"},
+         "boarding_time": {"type": "string"}, "gate": {"type": "string"}, "group": {"type": "string"}, "passengers": {"type": "string"}},
+         "required": ["summary"]}},
+    {"name": "fail", "description": "Stop: check-in is not possible online (not open yet, closed, must be done at the airport, blocked).",
+     "input_schema": {"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"]}},
+]
+
+CHECKIN_SYSTEM = """You operate a real web browser to do ONLINE CHECK-IN on {airline} ({url}) for the user.
+Booking reference: {{{{pnr}}}}. Surname for lookup: {{{{last_name}}}}. Seat wish: {seat}.
+Travellers on file (data is hidden; type the placeholders, they are filled in for you):
+{pax}
+Other placeholders: {extra}
+
+Each turn you get a screenshot with red numbered labels and a list of those elements. Use ONE tool per turn.
+Rules:
+- Stay on the airline's site. Accept or close cookie banners. Prefer English pages.
+- Seat: "window" = pick a FREE window seat (A or F/K style letters at the edge) if available; "aisle" = free aisle seat; "keep" = do not change. Never pick a seat that costs money.
+- NEVER pay or enter card details. Any fee, paid seat, paid bag or upsell: decline it, and if you cannot continue without paying, call ask_user.
+- Declarations/dangerous goods confirmations: accept them (they are standard).
+- Passport/APIS forms: use the placeholders. If a value is missing (placeholder not listed), call ask_user.
+- If the site sends a verification code, call ask_otp, then type {{{{otp}}}}.
+- When the boarding pass is shown, click its download/"PDF"/"Apple Wallet" button if there is one, then call finish with the details you can read.
+- If online check-in is not open yet or not possible, call fail with the reason.
+- Write every "note" as a very short Saudi Arabic phrase (what you are doing), e.g. «أدخل رقم الحجز».
+- ask_user/ask_otp/fail texts: short Saudi Arabic."""
+
+
+def checkin_vars(d, airline, pnr, last, pax_ids):
+    pax = [p for p in d["passengers"] if p["id"] in pax_ids] or d["passengers"][:1]
+    v = {"pnr": pnr, "last_name": last or (pax[0]["last"] if pax else "")}
+    if d["contact"].get("email"):
+        v["email"] = d["contact"]["email"]
+    if d["contact"].get("phone"):
+        v["phone"] = d["contact"]["phone"]
+    if d["airlines"].get(airline, {}).get("member"):
+        v["member_number"] = d["airlines"][airline]["member"]
+    for i, p in enumerate(pax, 1):
+        for k, name in (("first", "first_name"), ("last", "last_name"), ("passport", "passport_number"), ("expiry", "passport_expiry"),
+                        ("nationality", "nationality"), ("dob", "birth_date"), ("gender", "gender")):
+            if p.get(k):
+                v["p%d_%s" % (i, name)] = p[k]
+    return v, pax
+
+
+def fill_vars(text, v):
+    return re.sub(r"\{\{\s*([a-z0-9_]+)\s*\}\}", lambda m: v.get(m.group(1), m.group(0)), text)
+
+
+def checkin_step(job, text, shot=None):
+    job["steps"].append({"t": _norm(str(text))[:120], "shot": shot, "at": int(time.time())})
+    job["steps"] = job["steps"][-80:]
+    checkin_save(job)
+
+
+def checkin_wait(job, kind, text, options=None):
+    job.update(status="need_otp" if kind == "otp" else "need_input",
+               question={"kind": kind, "text": _norm(text)[:200], "options": [str(o)[:40] for o in (options or [])][:4]},
+               answer=None)
+    job["event"].clear()
+    checkin_save(job)
+    send_push(job["uid"], "التشيك إن يحتاجك", job["question"]["text"], {"open": "checkin", "checkin": job["id"]})
+    job["event"].wait(CHECKIN_WAIT)
+    if job.get("stop"):
+        raise CheckinStop()
+    ans = job.get("answer")
+    job.update(status="running", question=None, answer=None)
+    if not ans:
+        raise RuntimeError("ما وصلني رد منك خلال ربع ساعة، وقفت.")
+    return ans
+
+
+def checkin_start(uid, airline, pnr, last, seat, pax_ids, booking=None, title=""):
+    if not os.path.exists(BROWSER_PY):
+        raise ValueError("المتصفح مو مركّب على الماك. شغّل: bash mac-setup/browser/install-browser.sh")
+    u = find_user_by_id(uid) or {}
+    key = u.get("claude_key") or shared_claude_key()
+    if not key:
+        raise ValueError("التشيك إن يحتاج مفتاح Claude في البوابة.")
+    with CHECKIN_LOCK:
+        if any(j["status"] in ("running", "need_otp", "need_input") for j in CHECKIN_JOBS.values()):
+            raise ValueError("فيه تشيك إن شغّال الحين. استنى يخلص.")
+    os.makedirs(CHECKIN_DIR, exist_ok=True)
+    checkin_cleanup()
+    jid = secrets.token_hex(5)
+    os.makedirs(checkin_dir(jid), exist_ok=True)
+    d = travel_load()
+    v, pax = checkin_vars(d, airline, pnr, last, pax_ids)
+    if not v.get("last_name"):
+        raise ValueError("أحتاج اسم العائلة. أضف راكب في إعدادات السفر أو اكتبه.")
+    job = {"id": jid, "uid": uid, "airline": airline, "airline_name": AIRLINES[airline]["name"], "pnr": pnr, "seat": seat,
+           "title": title or "%s · %s" % (AIRLINES[airline]["name"], pnr), "status": "running", "steps": [], "question": None,
+           "result": None, "error": None, "started": int(time.time()), "finished": None, "booking": booking,
+           "pax": [p["id"] for p in pax], "event": threading.Event(), "answer": None, "vars": v, "key": key}
+    with CHECKIN_LOCK:
+        CHECKIN_JOBS[jid] = job
+    checkin_save(job)
+    threading.Thread(target=checkin_run, args=(job,), daemon=True).start()
+    return job
+
+
+def _trim_images(messages, keep=2):
+    seen = 0
+    for m in reversed(messages):
+        if m["role"] != "user" or not isinstance(m["content"], list):
+            continue
+        for block in m["content"]:
+            if block.get("type") != "tool_result" or not isinstance(block.get("content"), list):
+                continue
+            if any(c.get("type") == "image" for c in block["content"]):
+                seen += 1
+                if seen > keep:
+                    block["content"] = [c for c in block["content"] if c.get("type") != "image"] + [{"type": "text", "text": "(old screenshot removed)"}]
+
+
+def checkin_run(job):
+    out = checkin_dir(job["id"])
+    br = None
+    try:
+        br = Browser(out)
+        _checkin_loop(job, br, out)
+    except CheckinStop:
+        job.update(status="stopped", error="وقّفته")
+    except Exception as e:
+        job.update(status="failed", error=str(e)[:300])
+        send_push(job["uid"], "التشيك إن ما كمل", "%s: %s" % (job["title"], job["error"]), {"open": "checkin", "checkin": job["id"]})
+    finally:
+        if br:
+            br.close()
+        job.update(finished=int(time.time()), question=None)
+        job.pop("key", None)
+        checkin_save(job)
+        with CHECKIN_LOCK:
+            CHECKIN_JOBS.pop(job["id"], None)
+
+
+def _checkin_loop(job, br, out):
+    al = AIRLINES[job["airline"]]
+    v = job["vars"]
+    secrets_ = sorted({val for k, val in v.items() if k.endswith(("passport_number", "birth_date", "phone", "member_number"))}, key=len, reverse=True)
+    pax_lines = "\n".join("- traveller %d: %s %s → {{p%d_first_name}} {{p%d_last_name}}%s" % (
+        i, p.get("first", ""), p.get("last", ""), i, i,
+        "".join(" {{p%d_%s}}" % (i, f) for f in ("passport_number", "passport_expiry", "nationality", "birth_date", "gender") if v.get("p%d_%s" % (i, f))))
+        for i, p in enumerate([p for p in travel_load()["passengers"] if p["id"] in job["pax"]], 1)) or "- (none saved)"
+    extra = " ".join("{{%s}}" % k for k in ("email", "phone", "member_number") if v.get(k)) or "(none)"
+    system = CHECKIN_SYSTEM.format(airline=al["name"] + " (" + job["airline"] + ")", url=al["url"],
+                                   seat={"window": "window", "aisle": "aisle"}.get(job["seat"], "keep"), pax=pax_lines, extra=extra)
+    model = load(CONFIG, {}).get("checkin_model") or CHECKIN_MODEL
+    checkin_step(job, "أفتح موقع %s" % al["name"])
+    r = br.cmd("goto", url=al["url"])
+    if r.get("error"):
+        raise RuntimeError("ما فتح الموقع: %s" % r["error"])
+    n = 0
+
+    def state(note=None):
+        nonlocal n
+        n += 1
+        s = br.cmd("state", file="step-%d.jpg" % n, timeout=60)
+        if s.get("error"):
+            return [{"type": "text", "text": "state error: " + s["error"]}], None
+        if note is not None:
+            checkin_step(job, note, "step-%d.jpg" % n)
+        els = json.dumps(s.get("elements", []), ensure_ascii=False)
+        for sec in secrets_:
+            els = els.replace(sec, "***")
+        txt = "URL: %s\nTitle: %s\nDownloads so far: %d\nElements: %s" % (s.get("url"), s.get("title"), len(s.get("downloads", [])), els[:14000])
+        return [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": s["shot"]}},
+                {"type": "text", "text": txt}], s
+
+    content, _ = state()
+    messages = [{"role": "user", "content": content + [{"type": "text", "text": "Start the online check-in."}]}]
+    deadline = time.time() + CHECKIN_MAX_SEC
+    for _ in range(CHECKIN_MAX_STEPS):
+        if job.get("stop"):
+            raise CheckinStop()
+        if time.time() > deadline:
+            raise RuntimeError("طوّل أكثر من 25 دقيقة، وقفت.")
+        resp = claude_messages(job["key"], {"model": model, "max_tokens": 1024, "system": system, "tools": CHECKIN_TOOLS,
+                                            "messages": messages})
+        blocks = resp.get("content", [])
+        messages.append({"role": "assistant", "content": blocks})
+        uses = [b for b in blocks if b.get("type") == "tool_use"]
+        if not uses:
+            messages.append({"role": "user", "content": [{"type": "text", "text": "Use one of the tools."}]})
+            continue
+        results = []
+        for i, b in enumerate(uses):
+            name, a = b["name"], b.get("input") or {}
+            last = i == len(uses) - 1
+            note = a.get("note") or ""
+            msg = "ok"
+            if name in ("click", "type", "select", "key", "scroll", "wait", "goto", "back"):
+                if name == "goto":
+                    host = urllib.parse.urlsplit(str(a.get("url", ""))).hostname or ""
+                    if not any(host == dmn or host.endswith("." + dmn) for dmn in al["domains"]):
+                        r = {"error": "only the airline's own site is allowed"}
+                    else:
+                        r = br.cmd("goto", url=a["url"])
+                elif name == "type":
+                    r = br.cmd("type", id=a.get("id"), text=fill_vars(str(a.get("text", "")), v), enter=bool(a.get("enter")))
+                elif name == "click":
+                    r = br.cmd("click", id=a.get("id"), x=a.get("x", 0), y=a.get("y", 0))
+                elif name == "select":
+                    r = br.cmd("select", id=a.get("id"), option=fill_vars(str(a.get("option", "")), v))
+                elif name == "key":
+                    k = str(a.get("key", ""))
+                    r = br.cmd("key", key=k) if k in ("Enter", "Tab", "Escape", "ArrowDown", "ArrowUp", "Backspace") else {"error": "key not allowed"}
+                elif name == "scroll":
+                    r = br.cmd("scroll", dy=int(a.get("dy", 600)))
+                elif name == "wait":
+                    r = br.cmd("wait", s=a.get("seconds", 2), timeout=20)
+                else:
+                    r = br.cmd("back")
+                if r.get("error") == "blocked_pay":
+                    msg = "BLOCKED: that is a payment button (%s). Payments are never allowed. Find the free option or call ask_user." % r.get("label", "")
+                    checkin_step(job, "وقفت عند زر دفع وما ضغطته")
+                    note = ""
+                elif r.get("error") == "blocked_card":
+                    msg = "BLOCKED: card/payment fields are never filled. Call ask_user."
+                    checkin_step(job, "ما عبّيت خانة بطاقة")
+                    note = ""
+                elif r.get("error"):
+                    msg = "error: " + r["error"]
+            elif name == "ask_otp":
+                checkin_step(job, "الموقع طلب رمز تحقق")
+                code = re.sub(r"\D", "", checkin_wait(job, "otp", a.get("prompt") or "الموقع أرسل رمز لجوالك"))[:10]
+                v["otp"] = code
+                checkin_step(job, "وصلني الرمز")
+                msg = "The user gave the code. Type {{otp}} now."
+            elif name == "ask_user":
+                ans = checkin_wait(job, "choice", a.get("question", ""), a.get("options") or [])
+                checkin_step(job, "اخترت: %s" % ans)
+                msg = "User answered: " + ans
+            elif name == "fail":
+                raise RuntimeError(_norm(a.get("reason", "ما قدرت أكمل"))[:200])
+            elif name == "finish":
+                checkin_finish(job, br, out, a)
+                return
+            if last:
+                content, _ = state(note or None)
+                results.append({"type": "tool_result", "tool_use_id": b["id"], "content": [{"type": "text", "text": msg}] + content})
+            else:
+                results.append({"type": "tool_result", "tool_use_id": b["id"], "content": msg})
+        messages.append({"role": "user", "content": results})
+        _trim_images(messages)
+    raise RuntimeError("خطوات كثيرة وما خلص. جرّب بنفسك من التطبيق حقهم.")
+
+
+def checkin_finish(job, br, out, a):
+    s = br.cmd("state", file="boarding.jpg", timeout=60)
+    dls = [p for p in s.get("downloads", []) if os.path.exists(p)]
+    pdf = next((p for p in dls if p.lower().endswith(".pdf")), None)
+    pk = next((p for p in dls if p.lower().endswith(".pkpass")), None)
+    if pdf:
+        shutil.copy(pdf, os.path.join(out, "boarding.pdf"))
+    else:
+        r = br.cmd("pdf", timeout=60)
+        if r.get("path") and os.path.exists(r["path"]):
+            shutil.move(r["path"], os.path.join(out, "boarding.pdf"))
+    if pk:
+        shutil.copy(pk, os.path.join(out, "boarding.pkpass"))
+    res = {k: _norm(str(a.get(k, "")))[:60] for k in ("summary", "seat", "seat_type", "flight", "origin", "destination", "date",
+                                                       "boarding_time", "gate", "group", "passengers")}
+    res["summary"] = _norm(str(a.get("summary", "")))[:240]
+    job.update(status="done", result=res)
+    checkin_step(job, "تم التشيك إن", "boarding.jpg")
+    if job.get("booking"):
+        path = _mem_file(job["uid"], "bookings")
+        books = load(path, [])
+        for b in books:
+            if b.get("id") == job["booking"]:
+                b["checkin"] = {"id": job["id"], "seat": res.get("seat", "")}
+        save(path, books)
+    seat = res.get("seat")
+    send_push(job["uid"], "تم التشيك إن ✓", "%s%s" % (job["title"], (" · مقعدك %s" % seat) if seat else ""),
+              {"open": "checkin", "checkin": job["id"]})
+
+
+def checkin_due(uid, u, b, st, now):
+    """يُستدعى من booking_tick: أول ما يفتح التشيك إن يرسل إشعار، أو يبدأ لحاله لو مشغّل «بدون سؤال»."""
+    al = airline_of(b.get("flight"))
+    if not al or b.get("ci_notified") or b.get("checkin") or u.get("role") != "owner":
+        return False
+    if now < st - AIRLINES[al]["open_h"] * 3600 or st - now < 2 * 3600:
+        return False
+    b["ci_notified"] = int(now)
+    d = travel_load()
+    ref = re.sub(r"[^A-Z0-9]", "", str(b.get("ref", "")).upper())
+    if d.get("auto") and PNR_RE.match(ref or "") and d["passengers"]:
+        try:
+            checkin_start(uid, al, ref, "", d.get("seat", "window"), [d["passengers"][0]["id"]], booking=b.get("id"), title=b.get("title", ""))
+            send_push(uid, "بدأت التشيك إن", b.get("title", ""), {"open": "checkin"})
+            return True
+        except ValueError:
+            pass
+    send_push(uid, "فتح التشيك إن", "%s · أسويه؟" % b.get("title", ""), {"open": "checkin_prompt", "booking": b.get("id", "")})
+    return True
+
+
+def travel_flights(uid):
+    out = []
+    now = time.time()
+    for b in load(_mem_file(uid, "bookings"), []):
+        al = airline_of(b.get("flight"))
+        st = booking_start(uid, b)
+        if b.get("type") != "flight" or not al or not st or st < now:
+            continue
+        opens = st - AIRLINES[al]["open_h"] * 3600
+        out.append({"id": b.get("id"), "title": b.get("title", ""), "start": b.get("start", ""), "start_ts": int(st),
+                    "airline": al, "airline_name": AIRLINES[al]["name"], "ref": b.get("ref", ""), "opens_at": int(opens),
+                    "open": opens <= now and st - now > 3600, "checkin": (b.get("checkin") or {}).get("id"),
+                    "seat": (b.get("checkin") or {}).get("seat", "")})
+    return sorted(out, key=lambda x: x["start_ts"])[:10]
+
+
 # ── الحجوزات: تذكير الليلة اللي قبل، ووقت الطلعة (من البيت، مع الزحمة لو فيه مفتاح Google) ──
 LEAVE_BUFFER = {"restaurant": 10, "appointment": 15, "event": 20, "train": 30, "car": 15, "taxi": 0}
 BOOKING_TYPES = ("flight", "train", "hotel", "restaurant", "appointment", "event", "taxi", "car")
@@ -5816,6 +6595,8 @@ def booking_tick(uid, u):
             continue
         if not st:
             continue
+        if b.get("type") == "flight" and checkin_due(uid, u, b, st, now):
+            changed = True
         when = datetime.datetime.fromtimestamp(st)
         # الليلة اللي قبل · 9 المسا
         eve = datetime.datetime.combine(when.date() - datetime.timedelta(days=1), datetime.time(21, 0)).timestamp()
