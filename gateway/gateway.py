@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.34.1"
+VERSION = "1.34.2"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -6002,6 +6002,12 @@ def _ab_text(blob):
         return ""
 
 
+def python_app_path():
+    """البرنامج اللي الماك يعطيه الصلاحية: في بايثون Homebrew هو Python.app داخل الـ framework، مو bin/python3."""
+    app = os.path.join(sys.base_prefix, "Resources", "Python.app")
+    return app if os.path.isdir(app) else os.path.realpath(sys.executable)
+
+
 def sms_fetch(after_row, since_ts, extra):
     """رسايل البنوك الجديدة من تطبيق الرسائل (قراءة بس)."""
     import sqlite3
@@ -6017,7 +6023,7 @@ def sms_fetch(after_row, since_ts, extra):
                     shutil.copyfile(MSG_DB + ext, os.path.join(tmp, "chat" + ext))
         except PermissionError:
             raise MailError("البوابة ما تقدر تقرأ الرسائل. في الماك: إعدادات النظام ← الخصوصية والأمن ← الوصول الكامل للقرص، "
-                            "وتأكد إن «%s» موجود ومفعّل، وبعدين أعد تشغيل البوابة." % os.path.realpath(sys.executable))
+                            "اضغط + وأضف «%s»، وبعدين أعد تشغيل البوابة." % python_app_path())
         con = sqlite3.connect(os.path.join(tmp, "chat"), timeout=10)
         rows = con.execute(
             "SELECT m.ROWID, m.text, m.attributedBody, m.date, h.id FROM message m LEFT JOIN handle h ON h.ROWID = m.handle_id "
