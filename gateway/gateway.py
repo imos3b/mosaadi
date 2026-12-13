@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.34.2"
+VERSION = "1.34.3"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -6004,7 +6004,8 @@ def _ab_text(blob):
 
 def python_app_path():
     """البرنامج اللي الماك يعطيه الصلاحية: في بايثون Homebrew هو Python.app داخل الـ framework، مو bin/python3."""
-    app = os.path.join(sys.base_prefix, "Resources", "Python.app")
+    # realpath: المسار الحقيقي في Cellar، مو اختصار opt (الماك يقارن بالمسار الحقيقي)
+    app = os.path.realpath(os.path.join(sys.base_prefix, "Resources", "Python.app"))
     return app if os.path.isdir(app) else os.path.realpath(sys.executable)
 
 
@@ -6021,7 +6022,8 @@ def sms_fetch(after_row, since_ts, extra):
             for ext in ("", "-wal", "-shm"):
                 if os.path.exists(MSG_DB + ext):
                     shutil.copyfile(MSG_DB + ext, os.path.join(tmp, "chat" + ext))
-        except PermissionError:
+        except PermissionError as e:
+            sys.stderr.write("sms copy: %s\n" % e)
             raise MailError("البوابة ما تقدر تقرأ الرسائل. في الماك: إعدادات النظام ← الخصوصية والأمن ← الوصول الكامل للقرص، "
                             "اضغط + وأضف «%s»، وبعدين أعد تشغيل البوابة." % python_app_path())
         con = sqlite3.connect(os.path.join(tmp, "chat"), timeout=10)
