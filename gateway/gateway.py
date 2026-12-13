@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.33.0"
+VERSION = "1.34.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -426,6 +426,8 @@ class Gateway(BaseHTTPRequestHandler):
                 return self.spend_api(u, method)
             if path == "/gateway/travel":
                 return self.travel_api(u, method)
+            if path == "/gateway/dine":
+                return self.dine_api(u, method)
             if path.startswith("/gateway/checkin"):
                 return self.checkin_api(u, method, path)
             if path == "/gateway/eta" and method == "POST":
@@ -973,6 +975,54 @@ class Gateway(BaseHTTPRequestHandler):
             save(TRAVEL_FILE, d)
         return self.reply(200, dict(travel_public(d), flights=travel_flights(u["id"]), jobs=checkin_recent(),
                                     ready=os.path.exists(BROWSER_PY), has_key=bool(u.get("claude_key") or shared_claude_key())))
+
+    def dine_api(self, u, method):
+        if u["role"] != "owner":
+            return self.error(403, "للمالك بس.")
+        if method == "GET":
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            j = checkin_get(q.get("id", [""])[0])
+            return self.reply(200, dine_public(j)) if j else self.error(404, "ما لقيته.")
+        req = json.loads(self.body() or b"{}")
+        act = req.get("action")
+        if act == "start":
+            text = _norm(str(req.get("request", "")))
+            if len(text) < 4:
+                return self.error(400, "وش تبي تحجز؟")
+            try:
+                job = dine_start(u["id"], text, str(req.get("conversation", ""))[:40])
+            except ValueError as e:
+                return self.error(400, str(e))
+            return self.reply(200, dine_public(job))
+        with CHECKIN_LOCK:
+            job = CHECKIN_JOBS.get(str(req.get("id", "")))
+        if not job:
+            return self.error(404, "الحجز هذا خلص أو مو موجود.")
+        if act == "pick":
+            opts = (job.get("options") or {}).get("places") or []
+            try:
+                i = int(req.get("place", -1))
+                p = opts[i]
+            except (ValueError, IndexError, TypeError):
+                return self.error(400, "اختر مكان.")
+            t = str(req.get("time", ""))[:5]
+            if t not in p["times"]:
+                return self.error(400, "اختر وقت من الأوقات المتاحة.")
+            job["pick"] = {"place": i, "time": t, "party": max(1, min(int(req.get("party") or 2), 20)),
+                           "seating": _norm(str(req.get("seating", "")))[:30], "note": _norm(str(req.get("note", "")))[:160]}
+            job["event"].set()
+        elif act == "stop":
+            job["stop"] = True
+            job["event"].set()
+        elif act in ("otp", "answer"):
+            ans = str(req.get("code" if act == "otp" else "answer", "")).strip()[:60]
+            if not ans:
+                return self.error(400, "اكتب الرد.")
+            job["answer"] = ans
+            job["event"].set()
+        else:
+            return self.error(400, "طلب غلط.")
+        return self.reply(200, dine_public(job))
 
     def checkin_api(self, u, method, path):
         if u["role"] != "owner":
@@ -6633,7 +6683,7 @@ def checkin_get(jid):
     if j:
         return j
     j = load(os.path.join(checkin_dir(jid), "job.json"), None) if re.match(r"^[a-f0-9]{8,16}$", jid or "") else None
-    if j and j.get("status") in ("running", "need_otp", "need_input"):
+    if j and j.get("status") in ("running", "need_otp", "need_input", "need_pick"):
         j.update(status="failed", error="البوابة رجعت تشتغل وهو في النص", question=None)
     return j
 
@@ -6786,8 +6836,8 @@ def checkin_start(uid, airline, pnr, last, seat, pax_ids, booking=None, title=""
     if not key:
         raise ValueError("التشيك إن يحتاج مفتاح Claude في البوابة.")
     with CHECKIN_LOCK:
-        if any(j["status"] in ("running", "need_otp", "need_input") for j in CHECKIN_JOBS.values()):
-            raise ValueError("فيه تشيك إن شغّال الحين. استنى يخلص.")
+        if any(j["status"] in ("running", "need_otp", "need_input", "need_pick") for j in CHECKIN_JOBS.values()):
+            raise ValueError("فيه شغل بالمتصفح الحين (تشيك إن أو حجز). استنى يخلص.")
     os.makedirs(CHECKIN_DIR, exist_ok=True)
     checkin_cleanup()
     jid = secrets.token_hex(5)
@@ -6983,6 +7033,286 @@ def checkin_finish(job, br, out, a):
     send_push(job["uid"], "تم التشيك إن ✓", "%s%s" % (job["title"], (" · مقعدك %s" % seat) if seat else ""),
               {"open": "checkin", "checkin": job["id"]})
 
+
+# ── حجز المطاعم والكافيهات: نفس المتصفح المخفي، يدوّر على طاولة فاضية ويحجز بعد ما تختار ──
+# المرحلة 1: يدوّر (MyTable في السعودية، وOpenTable وTheFork وResy وSevenRooms وTableCheck برا، أو موقع المطعم)
+#            ويرجع 3 أماكن بأوقاتها. المرحلة 2: تختار مكان ووقت، وهو يحجز.
+# ما يدفع أبداً: عربون أو بطاقة ضمان ← يوقف ويعطيك الرابط تكمّل بنفسك.
+DINE_PLATFORMS = """Where to look:
+- Saudi Arabia: https://mytable.sa first (the main Saudi booking site), then the restaurant's own site.
+- Abroad: OpenTable (US/UK/Canada/UAE), TheFork (Europe), Resy and SevenRooms (US, Dubai), TableCheck (Japan), Quandoo, or the restaurant's own site.
+- To discover places you may use the search tool, then open the booking site."""
+
+DINE_TOOLS = [t for t in CHECKIN_TOOLS if t["name"] not in ("finish", "fail", "goto")] + [
+    {"name": "goto", "description": "Open a URL (booking platforms, restaurant sites).",
+     "input_schema": {"type": "object", "properties": {"url": {"type": "string"}, "note": {"type": "string"}}, "required": ["url", "note"]}},
+    {"name": "search", "description": "Web search (returns titles, urls, snippets). Use it to discover restaurants and their booking pages.",
+     "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
+    {"name": "propose", "description": "Phase 1 result: up to 3 places that have free tables near the requested time. The user picks one.",
+     "input_schema": {"type": "object", "properties": {
+         "city": {"type": "string"}, "timezone": {"type": "string", "description": "IANA zone of the city, e.g. Asia/Riyadh, Europe/London"},
+         "places": {"type": "array", "items": {"type": "object", "properties": {
+             "name": {"type": "string"}, "area": {"type": "string"}, "cuisine": {"type": "string"}, "rating": {"type": "string"},
+             "platform": {"type": "string"}, "url": {"type": "string"}, "times": {"type": "array", "items": {"type": "string"}},
+             "seating": {"type": "array", "items": {"type": "string"}}, "note": {"type": "string"}},
+             "required": ["name", "times"]}}}, "required": ["places"]}},
+    {"name": "finish", "description": "Phase 2: the reservation is confirmed on the site.",
+     "input_schema": {"type": "object", "properties": {
+         "restaurant": {"type": "string"}, "address": {"type": "string"}, "city": {"type": "string"}, "date": {"type": "string", "description": "YYYY-MM-DD"},
+         "time": {"type": "string", "description": "HH:MM 24h, local time of the restaurant"}, "timezone": {"type": "string"},
+         "party": {"type": "integer"}, "seating": {"type": "string"}, "ref": {"type": "string"}, "platform": {"type": "string"},
+         "phone": {"type": "string"}, "manage_url": {"type": "string"}, "summary": {"type": "string"}}, "required": ["restaurant", "date", "time"]}},
+    {"name": "fail", "description": "Stop: nothing bookable online (closed, fully booked, phone/WhatsApp only). Give the phone or WhatsApp link if you found it.",
+     "input_schema": {"type": "object", "properties": {"reason": {"type": "string"}, "phone": {"type": "string"}, "url": {"type": "string"}},
+                      "required": ["reason"]}},
+]
+
+DINE_SYSTEM = """You operate a real web browser to book a restaurant or cafe table for the user.
+User request (Saudi Arabic): «{request}»
+Now: {now} ({tz}). Home city: {home}. If the request names no city, use the city of an upcoming trip on that date, else the home city.
+Upcoming trips: {trips}
+{platforms}
+
+PHASE 1: find up to 3 suitable places with REAL free slots close to the requested time (check availability on the booking site; do not guess times).
+Then call propose. Prefer places that match the cuisine/area/mood asked. Times as HH:MM (24h).
+PHASE 2 starts when you receive the user's pick: open that place, choose that date/time/party/seating, fill the guest details with placeholders
+{{{{first_name}}}} {{{{last_name}}}} {{{{phone}}}} {{{{email}}}}, add the note if any, confirm, then call finish with the details shown.
+Rules:
+- NEVER pay, never enter card details, never accept a deposit or card guarantee. If the site requires it, call fail with the reason and the url so the user can finish it.
+- If a verification code is sent, call ask_otp then type {{{{otp}}}}. If you need a decision, call ask_user.
+- Decline marketing opt-ins. Accept cookies.
+- One tool per turn. Every "note" is a very short Saudi Arabic phrase. ask_user/fail texts in short Saudi Arabic. Place names as on the site."""
+
+
+def dine_trips(uid):
+    out = []
+    for b in load(_mem_file(uid, "bookings"), []):
+        if b.get("type") in ("flight", "hotel") and b.get("start", "") >= datetime.date.today().isoformat():
+            out.append("%s %s %s" % (b.get("type"), b.get("start", "")[:10], b.get("city") or b.get("title", "")))
+    return "; ".join(out[:6]) or "none"
+
+
+def dine_start(uid, request, conversation=""):
+    if not os.path.exists(BROWSER_PY):
+        raise ValueError("المتصفح مو مركّب على الماك. شغّل: bash mac-setup/browser/install-browser.sh")
+    u = find_user_by_id(uid) or {}
+    key = u.get("claude_key") or shared_claude_key()
+    if not key:
+        raise ValueError("حجز المطاعم يحتاج مفتاح Claude في البوابة.")
+    with CHECKIN_LOCK:
+        if any(j["status"] in ("running", "need_otp", "need_input", "need_pick") for j in CHECKIN_JOBS.values()):
+            raise ValueError("فيه شغل بالمتصفح الحين (تشيك إن أو حجز). استنى يخلص.")
+    os.makedirs(CHECKIN_DIR, exist_ok=True)
+    checkin_cleanup()
+    jid = secrets.token_hex(5)
+    os.makedirs(checkin_dir(jid), exist_ok=True)
+    d = travel_load()
+    me = d["passengers"][0] if d["passengers"] else {}
+    v = {"first_name": (me.get("first") or "").title(), "last_name": (me.get("last") or "").title(),
+         "phone": d["contact"].get("phone", ""), "email": d["contact"].get("email", "")}
+    job = {"id": jid, "kind": "dine", "uid": uid, "airline": "", "airline_name": "", "pnr": "", "seat": "",
+           "title": _norm(request)[:80], "request": _norm(request)[:400], "status": "running", "steps": [], "question": None,
+           "options": None, "pick": None, "result": None, "error": None, "started": int(time.time()), "finished": None,
+           "booking": None, "conversation": conversation, "event": threading.Event(), "answer": None, "vars": v, "key": key}
+    with CHECKIN_LOCK:
+        CHECKIN_JOBS[jid] = job
+    checkin_save(job)
+    threading.Thread(target=dine_run, args=(job,), daemon=True).start()
+    return job
+
+
+def dine_public(job):
+    x = checkin_public(job)
+    x.update({k: job.get(k) for k in ("kind", "request", "options", "pick", "fail_phone", "fail_url")})
+    return x
+
+
+def dine_run(job):
+    out = checkin_dir(job["id"])
+    br = None
+    try:
+        br = Browser(out)
+        _dine_loop(job, br, out)
+    except CheckinStop:
+        job.update(status="stopped", error="وقّفته")
+    except Exception as e:
+        job.update(status="failed", error=str(e)[:300])
+    finally:
+        if br:
+            br.close()
+        job.update(finished=int(time.time()), question=None)
+        job.pop("key", None)
+        checkin_save(job)
+        with CHECKIN_LOCK:
+            CHECKIN_JOBS.pop(job["id"], None)
+
+
+def _dine_loop(job, br, out):
+    v = job["vars"]
+    cfg = load(CONFIG, {})
+    tz = cfg.get("timezone") or "Asia/Riyadh"
+    system = DINE_SYSTEM.format(request=job["request"], now=datetime.datetime.now().strftime("%A %Y-%m-%d %H:%M"), tz=tz,
+                                home=cfg.get("home_city") or "الرياض", trips=dine_trips(job["uid"]), platforms=DINE_PLATFORMS)
+    model = cfg.get("checkin_model") or CHECKIN_MODEL
+    checkin_step(job, "أدوّر على أماكن فيها طاولة")
+    n = 0
+
+    def state(note=None):
+        nonlocal n
+        n += 1
+        s = br.cmd("state", file="step-%d.jpg" % n, timeout=60)
+        if s.get("error"):
+            return [{"type": "text", "text": "state error: " + s["error"]}]
+        if note:
+            checkin_step(job, note, "step-%d.jpg" % n)
+        els = json.dumps(s.get("elements", []), ensure_ascii=False)
+        for sec in (v.get("phone"), v.get("email")):
+            if sec:
+                els = els.replace(sec, "***")
+        return [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": s["shot"]}},
+                {"type": "text", "text": "URL: %s\nTitle: %s\nElements: %s" % (s.get("url"), s.get("title"), els[:14000])}]
+
+    messages = [{"role": "user", "content": [{"type": "text", "text": "Start phase 1. The browser is on a blank page; use goto or search."}]}]
+    deadline = time.time() + 30 * 60
+    for _ in range(90):
+        if job.get("stop"):
+            raise CheckinStop()
+        if time.time() > deadline:
+            raise RuntimeError("طوّل أكثر من نص ساعة، وقفت.")
+        resp = claude_messages(job["key"], {"model": model, "max_tokens": 1500, "system": system, "tools": DINE_TOOLS, "messages": messages})
+        blocks = resp.get("content", [])
+        messages.append({"role": "assistant", "content": blocks})
+        uses = [b for b in blocks if b.get("type") == "tool_use"]
+        if not uses:
+            messages.append({"role": "user", "content": [{"type": "text", "text": "Use one of the tools."}]})
+            continue
+        results = []
+        for i, b in enumerate(uses):
+            name, a = b["name"], b.get("input") or {}
+            last = i == len(uses) - 1
+            note = a.get("note") or ""
+            msg, want_state = "ok", True
+            if name in ("click", "type", "select", "key", "scroll", "wait", "goto", "back"):
+                if name == "goto":
+                    url = str(a.get("url", ""))
+                    r = br.cmd("goto", url=url) if url.startswith(("https://", "http://")) else {"error": "bad url"}
+                elif name == "type":
+                    r = br.cmd("type", id=a.get("id"), text=fill_vars(str(a.get("text", "")), v), enter=bool(a.get("enter")))
+                elif name == "click":
+                    r = br.cmd("click", id=a.get("id"), x=a.get("x", 0), y=a.get("y", 0))
+                elif name == "select":
+                    r = br.cmd("select", id=a.get("id"), option=str(a.get("option", "")))
+                elif name == "key":
+                    k = str(a.get("key", ""))
+                    r = br.cmd("key", key=k) if k in ("Enter", "Tab", "Escape", "ArrowDown", "ArrowUp", "Backspace") else {"error": "key not allowed"}
+                elif name == "scroll":
+                    r = br.cmd("scroll", dy=int(a.get("dy", 600)))
+                elif name == "wait":
+                    r = br.cmd("wait", s=a.get("seconds", 2), timeout=20)
+                else:
+                    r = br.cmd("back")
+                if r.get("error") == "blocked_pay":
+                    msg, note = "BLOCKED: payment/deposit button. Never pay. Call fail with the url so the user can finish.", ""
+                    checkin_step(job, "المطعم يطلب دفع، وقفت")
+                elif r.get("error") == "blocked_card":
+                    msg, note = "BLOCKED: card fields are never filled. Call fail with the url.", ""
+                    checkin_step(job, "يطلب بطاقة، ما عبّيتها")
+                elif r.get("error"):
+                    msg = "error: " + r["error"]
+            elif name == "search":
+                res = searx_results(str(a.get("query", "")), n=8)
+                checkin_step(job, "أبحث: %s" % _norm(str(a.get("query", "")))[:60])
+                msg = json.dumps(res, ensure_ascii=False)[:6000] if res else "no results (search not configured). Go to the booking sites directly."
+                want_state = False
+            elif name == "ask_otp":
+                checkin_step(job, "الموقع طلب رمز تحقق")
+                v["otp"] = re.sub(r"\D", "", checkin_wait(job, "otp", a.get("prompt") or "الموقع أرسل رمز لجوالك"))[:10]
+                checkin_step(job, "وصلني الرمز")
+                msg = "The user gave the code. Type {{otp}} now."
+            elif name == "ask_user":
+                ans = checkin_wait(job, "choice", a.get("question", ""), a.get("options") or [])
+                checkin_step(job, "اخترت: %s" % ans)
+                msg = "User answered: " + ans
+            elif name == "propose":
+                msg = dine_wait_pick(job, a)
+            elif name == "fail":
+                job["fail_phone"] = _norm(str(a.get("phone", "")))[:30]
+                job["fail_url"] = str(a.get("url", ""))[:300] if str(a.get("url", "")).startswith("https://") else ""
+                raise RuntimeError(_norm(a.get("reason", "ما قدرت أحجز"))[:200])
+            elif name == "finish":
+                dine_finish(job, a)
+                return
+            if last and want_state:
+                content = state(note or None)
+                results.append({"type": "tool_result", "tool_use_id": b["id"], "content": [{"type": "text", "text": msg}] + content})
+            else:
+                results.append({"type": "tool_result", "tool_use_id": b["id"], "content": msg})
+        messages.append({"role": "user", "content": results})
+        _trim_images(messages)
+    raise RuntimeError("خطوات كثيرة وما خلص. جرّب تحجز بنفسك.")
+
+
+def dine_wait_pick(job, a):
+    places = []
+    for p in (a.get("places") or [])[:4]:
+        if not isinstance(p, dict) or not p.get("name"):
+            continue
+        times = [t for t in (str(x)[:5] for x in (p.get("times") or [])) if re.match(r"^\d{1,2}:\d{2}$", t)][:6]
+        if not times:
+            continue
+        places.append({k: _norm(str(p.get(k, "")))[:60] for k in ("name", "area", "cuisine", "rating", "platform", "note")}
+                      | {"url": str(p.get("url", ""))[:300], "times": times, "seating": [str(s)[:20] for s in (p.get("seating") or [])][:4]})
+    if not places:
+        raise RuntimeError("ما لقيت مكان فيه طاولة فاضية قريب من الوقت اللي تبيه.")
+    job.update(options={"city": _norm(str(a.get("city", "")))[:40], "timezone": str(a.get("timezone", ""))[:40], "places": places},
+               status="need_pick", pick=None, answer=None)
+    job["event"].clear()
+    checkin_step(job, "لقيت مكان واحد" if len(places) == 1 else "لقيت %d أماكن، اختر" % len(places))
+    checkin_save(job)
+    job["event"].wait(CHECKIN_WAIT)
+    if job.get("stop"):
+        raise CheckinStop()
+    pk = job.get("pick")
+    if not pk:
+        raise RuntimeError("ما اخترت مكان خلال ربع ساعة، وقفت.")
+    job["status"] = "running"
+    p = places[pk["place"]]
+    checkin_step(job, "أحجز %s الساعة %s" % (p["name"], pk["time"]))
+    checkin_save(job)
+    return ("PHASE 2. The user picked «%s» (%s) at %s for %d people%s%s. Book it now on its site (%s)." % (
+        p["name"], p.get("area", ""), pk["time"], pk["party"], (", seating: %s" % pk["seating"]) if pk.get("seating") else "",
+        (", note for the restaurant: %s" % pk["note"]) if pk.get("note") else "", p.get("url") or p.get("platform") or "find it"))
+
+
+def dine_finish(job, a):
+    res = {k: _norm(str(a.get(k, "")))[:80] for k in ("restaurant", "address", "city", "date", "time", "timezone", "seating", "ref",
+                                                       "platform", "phone", "summary")}
+    res["party"] = int(a.get("party") or (job.get("pick") or {}).get("party") or 2)
+    mu = str(a.get("manage_url", ""))
+    res["manage_url"] = mu[:300] if mu.startswith("https://") else ""
+    job.update(status="done", result=res)
+    checkin_step(job, "انحجز")
+    # للحجوزات: وقت المطعم بتوقيت الماك (لو برا السعودية)، عشان «اطلع الحين» والتذكير
+    try:
+        start = datetime.datetime.strptime("%s %s" % (res["date"], res["time"][:5]), "%Y-%m-%d %H:%M")
+        if res.get("timezone"):
+            from zoneinfo import ZoneInfo
+            start = start.replace(tzinfo=ZoneInfo(res["timezone"])).astimezone().replace(tzinfo=None)
+        res["start_local"] = start.strftime("%Y-%m-%dT%H:%M")
+        path = _mem_file(job["uid"], "bookings")
+        books = load(path, [])
+        b = {"id": secrets.token_hex(4), "key": _key("book", "restaurant", res["restaurant"], start.strftime("%Y-%m-%dT%H:%M")),
+             "type": "restaurant", "title": "حجز %s" % res["restaurant"], "start": start.strftime("%Y-%m-%dT%H:%M"), "end": "",
+             "location": ", ".join(x for x in (res["restaurant"], res["address"], res["city"]) if x)[:160], "flight": "",
+             "international": False, "created": int(time.time()), "city": res["city"][:40], "ref": res["ref"][:30],
+             "details": "%d أشخاص%s" % (res["party"], (" · " + res["seating"]) if res["seating"] else ""), "dine": job["id"]}
+        books.append(b)
+        save(path, books[-40:])
+        job["booking"] = b["id"]
+    except Exception as e:
+        sys.stderr.write("dine booking: %s\n" % e)
+    send_push(job["uid"], "انحجز ✓", "%s · %s %s · %d أشخاص" % (res["restaurant"], res["date"], res["time"], res["party"]),
+              {"open": "bookings"})
 
 def checkin_due(uid, u, b, st, now):
     """يُستدعى من booking_tick: أول ما يفتح التشيك إن يرسل إشعار، أو يبدأ لحاله لو مشغّل «بدون سؤال»."""
