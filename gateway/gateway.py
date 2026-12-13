@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.34.4"
+VERSION = "1.34.6"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -887,7 +887,7 @@ class Gateway(BaseHTTPRequestHandler):
         if method == "POST":
             req = json.loads(self.body() or b"{}")
             act = req.get("action")
-            with _SPEND_LOCK:
+            with _SPEND_EDIT:
                 d = spend_load(uid)
                 st = d["settings"]
                 if act == "settings":
@@ -2888,10 +2888,10 @@ def pick_local_model(pref=""):
     return ""
 
 
-def ask_json(model, prompt, timeout=300):
+def ask_json(model, prompt, timeout=300, num_ctx=8192):
     body = json.dumps({"model": model, "stream": False, "format": "json", "think": False,
                        "messages": [{"role": "user", "content": prompt}],
-                       "options": {"temperature": 0.1, "num_ctx": 8192}}).encode()
+                       "options": {"temperature": 0.1, "num_ctx": num_ctx}}).encode()
     base = load(CONFIG, {})["upstreams"]["ollama"].rstrip("/")
     r = urllib.request.urlopen(urllib.request.Request(base + "/api/chat", data=body,
                                                       headers={"Content-Type": "application/json"}), timeout=timeout)
@@ -6167,7 +6167,7 @@ def spend_parse(msgs, model):
             try:
                 r = ask_json(model, SPEND_PROMPT % (json.dumps(SPEND_CATS, ensure_ascii=False),
                                                     "\n\n".join("[%d] (%s) %s" % (i, m["bank_name"], m["text"][:450]) for i, m in enumerate(batch))),
-                             timeout=240)
+                             timeout=240, num_ctx=4096)
                 items = {int(x.get("i", -1)): x for x in (r.get("items") or []) if isinstance(x, dict)}
             except Exception as e:
                 sys.stderr.write("spend parse: %s\n" % e)
@@ -6250,9 +6250,14 @@ def _spend_tick(uid, force):
             status["mail"] = {"ok": False, "error": str(e), "at": int(now)}
         except Exception as e:
             status["mail"] = {"ok": False, "error": "ما قدرت أقرأ الإيميل: %s" % str(e)[:120], "at": int(now)}
-    model = pick_local_model(u.get("last_model", ""))
+    # الموديل المحمّل الحين (ما نحمّل موديل ثاني ونطرد موديل المحادثة)، و36 رسالة بالكثير كل مرة عشان الماك ما يثقل.
+    # الأقدم من كذا تنقرأ بالتقريب (أسرع بكثير)، وأغلب رسايل البنوك صيغتها ثابتة.
+    model = pick_local_model("")
     status["model"] = bool(model)
-    new = spend_parse(msgs, model) if msgs else {}
+    msgs.sort(key=lambda m: m["at"], reverse=True)
+    new = spend_parse(msgs[:36], model) if msgs else {}
+    if len(msgs) > 36:
+        new.update(spend_parse(msgs[36:], ""))
     added = []
     for k, tx in sorted(new.items(), key=lambda kv: kv[1]["at"]):
         if k in d["tx"] or _dupe(tx, d["tx"]):
@@ -6300,7 +6305,24 @@ def _spend_tick(uid, force):
             send_push(uid, "مصروف الأسبوع", "صرفت %s ريال هالأسبوع، والشهر %s%s" % (
                 _money(week), _money(s["total"]), (" من %s" % _money(st["budget"])) if st["budget"] else ""), {"open": "spend"})
         d["sent"] = {k: v for k, v in d["sent"].items() if now - v < 60 * 86400}
-    save(spend_file(uid), d)
+    _spend_merge_save(uid, d)
+
+
+_SPEND_EDIT = threading.Lock()
+
+
+def _spend_merge_save(uid, d):
+    """القراءة تاخذ وقت، وأنت ممكن تعدّل بنفس الوقت (تصنيف، بطاقة، إعدادات): تعديلاتك تبقى."""
+    with _SPEND_EDIT:
+        cur = spend_load(uid)
+        d["settings"] = cur["settings"]
+        for k, c in cur["cards"].items():
+            if k in d["cards"]:
+                d["cards"][k].update({x: c[x] for x in ("include", "label") if x in c})
+        for k, t in cur["tx"].items():
+            if k in d["tx"]:
+                d["tx"][k].update({x: t[x] for x in ("category", "excluded") if x in t})
+        save(spend_file(uid), d)
 
 
 def _money(v):
