@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.34.0"
+VERSION = "1.34.1"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -6010,12 +6010,14 @@ def sms_fetch(after_row, since_ts, extra):
         raise MailError("ما لقيت رسايل في الماك. في الآيفون: الإعدادات ← الرسائل ← إعادة توجيه الرسائل النصية، وفعّل الماك.")
     tmp = tempfile.mkdtemp(prefix="sms-", dir=HOME)
     try:
+        # copyfile (مو copy2): نسخ الصلاحيات والعلامات من مجلد الرسائل يطلّع PermissionError حتى لو القراءة مسموحة
         try:
             for ext in ("", "-wal", "-shm"):
                 if os.path.exists(MSG_DB + ext):
-                    shutil.copy2(MSG_DB + ext, os.path.join(tmp, "chat" + ext))
+                    shutil.copyfile(MSG_DB + ext, os.path.join(tmp, "chat" + ext))
         except PermissionError:
-            raise MailError("البوابة تحتاج «الوصول الكامل للقرص» عشان تقرأ الرسائل.")
+            raise MailError("البوابة ما تقدر تقرأ الرسائل. في الماك: إعدادات النظام ← الخصوصية والأمن ← الوصول الكامل للقرص، "
+                            "وتأكد إن «%s» موجود ومفعّل، وبعدين أعد تشغيل البوابة." % os.path.realpath(sys.executable))
         con = sqlite3.connect(os.path.join(tmp, "chat"), timeout=10)
         rows = con.execute(
             "SELECT m.ROWID, m.text, m.attributedBody, m.date, h.id FROM message m LEFT JOIN handle h ON h.ROWID = m.handle_id "
