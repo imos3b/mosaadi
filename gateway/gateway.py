@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.34.6"
+VERSION = "1.36.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -891,14 +891,17 @@ class Gateway(BaseHTTPRequestHandler):
                 d = spend_load(uid)
                 st = d["settings"]
                 if act == "settings":
-                    for k in ("enabled", "sms", "mail", "subs", "weekly"):
+                    for k in ("enabled", "sms", "mail", "subs", "weekly", "each"):
                         if k in req:
                             st[k] = bool(req[k])
                     for k in ("budget", "big"):
                         if k in req:
                             st[k] = max(0, min(int(_num(req[k])), 10_000_000))
                     if isinstance(req.get("extra_senders"), list):
-                        st["extra_senders"] = [re.sub(r"[^\w .@-]", "", str(x))[:40] for x in req["extra_senders"] if str(x).strip()][:10]
+                        new = [re.sub(r"[^\w .@-]", "", str(x))[:40] for x in req["extra_senders"] if str(x).strip()][:20]
+                        if set(new) - set(st["extra_senders"]):
+                            d["mail_at"] = min(d.get("mail_at") or 0, time.time() - 40 * 86400) or time.time() - 40 * 86400   # مرسل جديد: نقرأ إيميلاته لآخر 40 يوم
+                        st["extra_senders"] = new
                 elif act == "card":
                     c = d["cards"].get(str(req.get("key", "")))
                     if not c:
@@ -915,9 +918,49 @@ class Gateway(BaseHTTPRequestHandler):
                         t["category"] = req["category"]
                     if "excluded" in req:
                         t["excluded"] = bool(req["excluded"])
+                elif act in ("ingest", "paste", "applepay"):
+                    pass
                 elif act != "scan":
                     return self.error(400, "طلب غلط.")
-                save(spend_file(uid), d)
+                if act not in ("ingest", "paste", "applepay"):
+                    save(spend_file(uid), d)
+            if act == "applepay":
+                # أتمتة «المعاملة» في الآيفون: المبلغ والمحل واسم البطاقة (بطاقات برا اللي تنبيهاتها من تطبيقها بس)
+                if req.get("test"):
+                    send_push(uid, "وصلت ✓", "مساعدي يستقبل عمليات Apple Pay.", {"open": "spend"})
+                    return self.reply(200, {"ok": True, "queued": 0})
+                tx = spend_applepay_tx(req)
+                if not tx:
+                    return self.error(400, "ما فهمت المبلغ.")
+                threading.Thread(target=spend_ingest, args=(uid, [{"id": tx["id"], "src": "applepay", "text": tx["text"],
+                                 "bank": tx["bank"], "bank_name": tx["bank_name"], "at": tx["at"]}], "applepay"),
+                                 kwargs={"parsed": {tx["id"]: tx}}, daemon=True).start()
+                return self.reply(200, {"ok": True, "queued": 1})
+            if act == "ingest" and req.get("test"):
+                send_push(uid, "وصلت ✓", "مساعدي يستقبل رسايل البنك من جوالك.", {"open": "spend"})
+                return self.reply(200, {"ok": True, "queued": 0})
+            if act == "ingest":
+                # رسايل البنوك من الجوال (اختصار الآيفون أو الأندرويد): نرد على طول، والقراءة بالخلفية
+                src = "android" if req.get("src") == "android" else "iphone"
+                raw = req.get("msgs") if isinstance(req.get("msgs"), list) else [req]
+                msgs = spend_phone_msgs(raw[:2000], src, d["settings"].get("extra_senders") or [])
+                threading.Thread(target=spend_ingest, args=(uid, msgs, src), daemon=True).start()
+                return self.reply(200, {"ok": True, "queued": len(msgs)})
+            if act == "paste":
+                msgs = spend_phone_msgs([{"text": req.get("text", "")}], "paste", [], keep_all=True)
+                if not msgs:
+                    return self.error(400, "الصق نص الرسالة.")
+                got = spend_parse(msgs, "")   # بالتقريب: سريع، وأنت تشوفه وتعدّله قبل الحفظ
+                tx = next(iter(got.values()), None)
+                if not tx:
+                    return self.error(422, "ما لقيت فيها عملية شراء أو مبلغ.")
+                if req.get("category") in SPEND_CATS:
+                    tx["category"] = req["category"]
+                if req.get("merchant"):
+                    tx["merchant"] = _norm(str(req["merchant"]))[:40]
+                if not req.get("save"):
+                    return self.reply(200, {"preview": spend_public_tx(d, tx)})
+                spend_ingest(uid, msgs, "paste", parsed=got)
             if act in ("scan", "settings"):
                 threading.Thread(target=spend_tick, args=(uid, True), daemon=True).start()
         d = spend_load(uid)
@@ -5941,13 +5984,18 @@ SPEND_COUNTED = ("purchase", "bill", "withdrawal")
 BANKS = [
     # (الرمز، الاسم، نمط اسم مرسل الـ SMS، دومين الإيميل)
     ("amex", "American Express", r"amex|american ?express", "americanexpress"),
+    ("alinmapay", "الإنماء باي", r"alinma ?pay", "alinmapay"),
     ("alinma", "الإنماء", r"alinma|inma", "alinma"),
     ("rajhi", "الراجحي", r"rajhi", "alrajhi"),
     ("bilad", "البلاد", r"bilad", "bankalbilad"),
-    ("saib", "SAIB", r"saib", "saib.com"),
+    ("saib", "SAIB", r"saib|^sib$|^sib[ _-]", "saib.com"),
     ("sab", "SAB", r"^sabb?$|^sab[ _-]|sabb", "sab.com"),
     ("snb", "الأهلي", r"snb|ahli|ncb", "alahli"),
     ("bsf", "الفرنسي", r"bsf|fransi", "alfransi"),
+    ("stcbank", "STC Bank", r"stc ?bank|stc ?pay", "stcbank"),
+    ("barq", "برق", r"barq", "barq"),
+    ("d360", "D360", r"d360|d 360", "d360.com"),
+    ("paypal", "PayPal", r"paypal", "paypal"),   # إيصالات PayPal بالإيميل (service@paypal.com …)
 ]
 FX = {"SAR": 1.0, "USD": 3.75, "EUR": 4.1, "GBP": 4.8, "AED": 1.02, "KWD": 12.2, "BHD": 9.95, "QAR": 1.03, "OMR": 9.75,
       "EGP": 0.076, "TRY": 0.11, "JPY": 0.025}
@@ -5974,6 +6022,7 @@ def spend_load(uid):
     st.setdefault("big", 1000)
     st.setdefault("subs", True)
     st.setdefault("weekly", True)
+    st.setdefault("each", True)      # إشعار مع كل عملية (من رسايل الجوال)
     st.setdefault("extra_senders", [])
     d.setdefault("sent", {})
     d.setdefault("status", {})
@@ -6033,7 +6082,8 @@ def sms_fetch(after_row, since_ts, extra):
         con = sqlite3.connect(os.path.join(tmp, "chat"), timeout=10)
         rows = con.execute(
             "SELECT m.ROWID, m.text, m.attributedBody, m.date, h.id FROM message m LEFT JOIN handle h ON h.ROWID = m.handle_id "
-            "WHERE m.is_from_me = 0 AND m.ROWID > ? ORDER BY m.ROWID LIMIT 5000", (int(after_row),)).fetchall()
+            "WHERE m.is_from_me = 0 AND m.ROWID > ? AND m.date > ? ORDER BY m.ROWID LIMIT 5000",
+            (int(after_row), int(max(since_ts - 978307200, 0) * 1e9))).fetchall()
         con.close()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -6054,8 +6104,9 @@ def sms_fetch(after_row, since_ts, extra):
     return out, last
 
 
-def spend_mail_fetch(since_sec):
-    doms = [b[3] for b in BANKS if b[3]]
+def spend_mail_fetch(since_sec, extra=()):
+    # دومينات البنوك المعروفة + اللي أضفتها أنت (بنوك برا ترسل إيميل، مثل @bank.com)
+    doms = [b[3] for b in BANKS if b[3]] + [x.lstrip("@").lower() for x in extra if "." in x or "@" in x]
     rows = mail_fetch_db(since_sec, senders=doms, limit=1500) or []
     out = []
     for e in rows:
@@ -6070,10 +6121,14 @@ def spend_mail_fetch(since_sec):
     return out
 
 
-AMOUNT_RE = re.compile(r"(?:SAR|SR|ر\.?س|ريال|USD|EUR|AED|GBP|\$)\s*[:\-]?\s*\d[\d,]*(?:\.\d{1,2})?|\d[\d,]*(?:\.\d{1,2})?\s*(?:SAR|SR|ر\.?س|ريال|USD|EUR|AED|GBP)", re.I)
+# العملة قبل الرقم أو بعده: «SAR 11» و«11 ريال» و«ريال سعودى 11» (بعض البنوك تكتبها كذا)، أو «مبلغ: … 11»
+_CUR = (r"(?:SAR|SR|ر\.?س|ريال(?:\s+سعود[يى])?|USD|EUR|AED|Dhs?|GBP|KWD|BHD|QAR|OMR|EGP|TRY|JPY|"
+        r"دولار(?:\s+أمريك[يى])?|يورو|درهم(?:\s+إمارات[يى])?|دينار|جنيه|ليرة|\$|€|£)")
+_NUM = r"\d[\d,]*(?:\.\d{1,2})?"
+AMOUNT_RE = re.compile(r"%s\s*[:\-]?\s*%s|%s\s*%s|(?:المبلغ|مبلغ|amount)\s*:?\s*[^\d\n]{0,20}%s" % (_CUR, _NUM, _NUM, _CUR, _NUM), re.I)
 OTP_RE = re.compile(r"(رمز التحقق|رمز التفعيل|كلمة المرور لمرة|OTP|verification code|one[- ]time|لا تشارك الرمز)", re.I)
 BUY_RE = re.compile(r"(شراء|purchase|POS|مدى|mada|apple pay|online|إنترنت|انترنت|نقاط البيع|سحب|withdraw|سداد|فاتورة|bill|"
-                    r"payment|خصم|debit|استرداد|refund|reversal|حوالة|transfer|مرفوض|declined)", re.I)
+                    r"payment|خصم|debit|استرداد|refund|reversal|حوالة|transfer|مرفوض|declined|used (?:for|at)|spent|charged|transaction|عملية)", re.I)
 
 
 def _num(s):
@@ -6112,24 +6167,39 @@ def cat_hint(merchant, text=""):
 def spend_guess(m):
     """لو ما فيه موديل: نطلّع المبلغ والمتجر بالتقريب."""
     t = m["text"]
+    pp_buy = r"receipt for your payment|payment to|you paid|automatic payment|you authori[sz]ed|pre-?approved payment|your order"
     typ = ("declined" if re.search(r"مرفوض|declined", t, re.I) else
            "refund" if re.search(r"استرداد|refund|reversal|مسترد", t, re.I) else
+           # PayPal: «وصلك فلوس» دخل، و«دفعت لمتجر» شراء، و«أرسلت لشخص» تحويل
+           "transfer_in" if re.search(r"you(?:'ve| have) got money|you(?:'ve| have) received|sent you|received a payment", t, re.I) else
+           "purchase" if re.search(pp_buy, t, re.I) else
+           "transfer_out" if re.search(r"you sent", t, re.I) else
            "transfer_in" if re.search(r"حوالة واردة|incoming transfer|إيداع|deposit|credited", t, re.I) else
            "transfer_out" if re.search(r"حوالة|transfer", t, re.I) else
            "withdrawal" if re.search(r"سحب|withdraw|ATM|صراف", t, re.I) else
            "bill" if re.search(r"سداد|فاتورة|bill", t, re.I) else
-           "purchase" if re.search(r"شراء|purchase|POS|مدى|mada|apple pay", t, re.I) else "other")
+           "purchase" if re.search(r"شراء|purchase|POS|مدى|mada|apple pay|used (?:for|at)|spent|charged", t, re.I) else "other")
     a = AMOUNT_RE.search(t)
     n = re.search(r"\d[\d,]*(?:\.\d{1,2})?", a.group(0)) if a else None
     amt = _num(n.group(0)) if n else 0
     cur = "SAR"
     if a:
+        w = t[a.start():a.end() + 25]   # «مبلغ: 45 دولار»: العملة بعد الرقم
         for c in FX:
-            if c in a.group(0).upper():
+            if c in w.upper():
                 cur = c
-        if "$" in a.group(0):
+        if "$" in w or "دولار" in w:
             cur = "USD"
-    mer = re.search(r"(?:لدى|من|في|\bat|merchant|\bIn)\s*:?\s+([^\n:*]{2,40})", t, re.I)
+        elif "يورو" in w or "€" in w:
+            cur = "EUR"
+        elif "درهم" in w or re.search(r"\bDhs?\b", w):
+            cur = "AED"
+        elif "£" in w or "جنيه إسترليني" in w:
+            cur = "GBP"
+        elif re.search(r"SAR|ريال|ر\.?س", w, re.I):
+            cur = "SAR"
+    mer = (re.search(r"(?:payment to|you paid(?: \S+){0,2} to|sent (?:a payment of )?\S+(?: \w{3})? to)\s+([^\n:*]{2,40})", t, re.I) or
+           re.search(r"(?:لدى|من|في|\bat|merchant|\bIn)\s*:?\s+([^\n:*]{2,40})", t, re.I))
     merchant = ""
     if mer:
         merchant = re.split(r"\s+(?:was|on|card|using|with|for|بطاقة|بتاريخ|في|عبر)\b|\s+\d|[،,.]", mer.group(1).strip(), maxsplit=1, flags=re.I)[0]
@@ -6145,6 +6215,7 @@ For EACH message return one object: {"i": index, "type": one of ["purchase","ref
 "merchant": short clean merchant name (e.g. "جاهز", "Netflix", "Panda") or "", "card": last 4 digits or "",
 "category": one of %s}
 Rules: credit card bill payment = card_payment. Salary/incoming = transfer_in. A declined or failed operation = declined.
+PayPal: a receipt/payment to a merchant or subscription = purchase; money sent to a person = transfer_out; money received = transfer_in.
 Return JSON: {"items": [ ... ]} with exactly one item per message.
 
 Messages:
@@ -6193,12 +6264,178 @@ def spend_parse(msgs, model):
     return out
 
 
+SMS_SRC = {"sms", "iphone", "android", "paste"}
+
+
+def _fp(t):
+    return re.sub(r"\s+", "", t.get("text") or "")[:200]
+
+
 def _dupe(tx, all_tx):
+    """نفس العملية جت من أكثر من مكان: الرسالة من الماك ومن الجوال، أو الرسالة وإيميل البنك أو فاتورة المتجر.
+    عمليتين حقيقيتين بنفس المبلغ (قهوتين ورا بعض) ما ندمجها: كل رسالة لها نص مختلف."""
+    fam = lambda x: "sms" if x["src"] in SMS_SRC else "ap" if x["src"] == "applepay" else "mail"
+    fam, fp = fam(tx), _fp(tx)
     for y in all_tx.values():
-        if y["id"] != tx["id"] and abs(y["at"] - tx["at"]) < 900 and abs(y["sar"] - tx["sar"]) < 0.01 and \
-                (not tx["card"] or not y["card"] or y["card"] == tx["card"]):
-            return True
+        if y["id"] == tx["id"] or y.get("type") != tx.get("type"):
+            continue
+        card_ok = not tx["card"] or not y["card"] or y["card"] == tx["card"]
+        same_cur = tx.get("currency") == y.get("currency")
+        if same_cur:
+            amt_ok = abs(y["amount"] - tx["amount"]) < 0.01
+        else:   # عملة ثانية: الإيميل يكتبها بالدولار والرسالة بالريال، والصرف بالتقريب
+            amt_ok = abs(y["sar"] - tx["sar"]) <= max(0.5, 0.04 * tx["sar"])
+        dt = abs(y["at"] - tx["at"])
+        yfam = "sms" if y["src"] in SMS_SRC else "ap" if y["src"] == "applepay" else "mail"
+        if fam == yfam == "sms":
+            if fp and fp == _fp(y):
+                return True       # نفس الرسالة: من الماك ومن الجوال
+            if y["src"] != tx["src"] and amt_ok and card_ok and dt < 300:
+                return True       # نفس الرسالة بس النص اختلف شوي (مسافات أو سطر)
+            continue
+        if not (amt_ok and card_ok):
+            continue
+        m1, m2 = _norm(tx.get("merchant") or "").lower()[:5], _norm(y.get("merchant") or "").lower()[:5]
+        if fam == yfam == "ap":
+            continue          # عمليتين Apple Pay بنفس المبلغ: حقيقيتين (المكرر نفسه ينمسك بالرقم)
+        if fam == yfam == "mail":
+            if dt < 900:
+                return True
+        elif dt < 6 * 3600 or (m1 and m1 == m2 and dt < 48 * 3600):
+            return True           # رسالة البنك + إيميله (الإيميل أحياناً يتأخر)
     return False
+
+
+BANK_TEXT = [(b[0], b[1], p) for b in BANKS for p in [{
+    "amex": r"american express|amex", "alinma": r"الإنماء|الانماء|alinma", "rajhi": r"الراجحي|rajhi",
+    "bilad": r"البلاد|bilad", "saib": r"الاستثمار|saib", "sab": r"\bsabb?\b", "snb": r"الأهلي|الاهلي|snb|alahli",
+    "bsf": r"الفرنسي|fransi|bsf", "alinmapay": r"alinma ?pay|الإنماء باي|انماء باي", "stcbank": r"stc ?bank|stc ?pay|إس تي سي بنك",
+    "barq": r"\bbarq\b|برق", "d360": r"d360|d 360", "paypal": r"paypal"}[b[0]]]]
+
+
+def spend_phone_msgs(raw, src, extra, keep_all=False):
+    """رسايل جاية من الجوال: نعرف البنك من المرسل، وإذا ما فيه مرسل (اختصار الآيفون) من نص الرسالة."""
+    out = []
+    now = int(time.time())
+    for r in raw:
+        if not isinstance(r, dict):
+            continue
+        text = str(r.get("text") or "").strip()[:1500]
+        if len(text) < 8:
+            continue
+        sender = re.sub(r"[^\w .@+-]", "", str(r.get("sender") or ""))[:40]
+        code, name = bank_of(sender) if sender else (None, None)
+        if not code:
+            for c, n, pat in BANK_TEXT:
+                if re.search(pat, text[:300], re.I):
+                    code, name = c, n
+                    break
+        if not code and not keep_all and src == "android" and not any(x and x.lower() in sender.lower() for x in extra):
+            continue   # الأندرويد يرسل من مرسلين يشبهون البنوك، ونتأكد هنا
+        try:
+            at = int(float(r.get("at") or now))
+        except (TypeError, ValueError):
+            at = now
+        if at > 1e12:
+            at //= 1000
+        at = min(max(at, now - 400 * 86400), now + 300)
+        key = hashlib.sha1(("%s|%s" % (re.sub(r"\s+", " ", text), at // 86400 if src == "paste" else "")).encode()).hexdigest()[:16]
+        out.append({"id": "%s-%s" % ({"iphone": "ip", "android": "an", "paste": "ps"}[src], r.get("id") and
+                                     re.sub(r"\W", "", str(r["id"]))[:20] or key),
+                    "src": src, "bank": code or "other", "bank_name": name or sender or "رسالة بنك",
+                    "sender": sender, "at": at, "text": text[:700]})
+    return out
+
+
+_AR_DIG = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
+_CARD_CUR = {"kast": "USD", "ether": "USD", "plasma": "USD", "redot": "USD"}
+
+
+def spend_applepay_tx(req):
+    """عملية Apple Pay من الاختصارات. المبلغ يجي نص حسب لغة الجوال: «$12.50» أو «12.50 US$» أو «١١٫٠٠ ر.س»."""
+    raw = str(req.get("amount_text") or "").translate(_AR_DIG).strip()[:40]
+    n = re.search(r"\d[\d,]*(?:\.\d{1,2})?", raw)
+    if not n:
+        return None
+    amt = _num(n.group(0))
+    if amt <= 0:
+        return None
+    card = _norm(str(req.get("card_name") or ""))[:30] or "Apple Pay"
+    merchant = _norm(str(req.get("merchant") or ""))[:40]
+    up = raw.upper()
+    cur = next((c for c in FX if c in up), None)
+    if not cur:
+        cur = ("USD" if "$" in raw else "EUR" if "€" in raw else "GBP" if "£" in raw else
+               "SAR" if re.search(r"ر\.?س|ريال|SR", raw) else
+               next((v for k, v in _CARD_CUR.items() if k in card.lower()), "SAR"))
+    now = int(time.time())
+    slug = re.sub(r"[^a-z0-9]+", "", card.lower())[:16] or "applepay"
+    key = hashlib.sha1(("%s|%s|%s|%s" % (amt, cur, merchant, card)).encode()).hexdigest()[:12]
+    tid = "ap-%s-%d" % (key, now // 120)   # نفس العملية لو الاختصار انعاد خلال دقيقتين
+    sar = round(amt * FX.get(cur, 1.0), 2)
+    return {"id": tid, "src": "applepay", "type": "purchase", "amount": amt, "currency": cur, "sar": sar,
+            "approx": cur != "SAR", "merchant": merchant, "card": "", "category": cat_hint(merchant, merchant),
+            "bank": "ap-" + slug, "bank_name": card, "at": now, "text": "Apple Pay · %s · %s %s" % (merchant, raw, card)}
+
+
+_INGEST = threading.Lock()
+
+
+def spend_ingest(uid, msgs, src, parsed=None):
+    """يقرأ رسايل الجوال ويضيف العمليات، ويرسل إشعار لكل عملية جديدة."""
+    if not msgs:
+        return
+    with _INGEST:   # رسالتين ورا بعض: وحدة وحدة عشان التكرار
+        d = spend_load(uid)
+        st = d["settings"]
+        if not st["enabled"]:
+            return
+        msgs = [m for m in msgs if m["id"] not in d["tx"] and m["id"] not in d.get("seen_phone", [])]
+        if not msgs:
+            return
+        if parsed is None:
+            model = pick_local_model("")
+            msgs.sort(key=lambda m: m["at"], reverse=True)
+            # رسالة أو رسالتين: الموديل (أدق). دفعة قديمة كبيرة (الأندرويد أول مرة): بالتقريب
+            parsed = spend_parse(msgs[:12], model) if len(msgs) <= 12 else spend_parse(msgs, "")
+        d["seen_phone"] = (d.get("seen_phone", []) + [m["id"] for m in msgs])[-5000:]
+        now = time.time()
+        if src != "paste":
+            ph = d["status"].setdefault(src, {"ok": True})
+            ph.update({"ok": True, "at": int(now), "found": ph.get("found", 0) + len(msgs)})
+            banks = set(ph.get("banks") or [])
+            banks.update(m["bank_name"] for m in msgs if m["bank"] != "other")
+            ph["banks"] = sorted(banks)[:12]
+        added = []
+        for k, tx in sorted(parsed.items(), key=lambda kv: kv[1]["at"]):
+            if k in d["tx"] or _dupe(tx, d["tx"]):
+                continue
+            d["tx"][k] = tx
+            added.append(tx)
+            if tx["card"]:
+                d["cards"].setdefault("%s-%s" % (tx["bank"], tx["card"]),
+                                      {"bank": tx["bank"], "bank_name": tx["bank_name"], "card": tx["card"], "include": True, "src": src})
+        _spend_merge_save(uid, d)
+    if src == "paste":
+        return
+    d = spend_load(uid)
+    for tx in added:
+        if not spend_counted(d, tx) or now - tx["at"] > 6 * 3600:
+            continue   # القديمة (أول مرة) بدون إشعارات
+        big = st["big"] and tx["sar"] >= st["big"]
+        if st.get("each", True) or big:
+            s = spend_summary(d)
+            left = (" · باقي من حد الشهر %s ريال" % _money(max(st["budget"] - s["total"], 0))) if st["budget"] else ""
+            amt = ("{:,.2f}" if tx["sar"] != int(tx["sar"]) else "{:,.0f}").format(tx["sar"])
+            send_push(uid, ("عملية بـ %s ريال" if big else "%s ريال") % amt,
+                      "%s · %s%s%s" % (tx["merchant"] or tx["bank_name"], tx["category"],
+                                       (" · %s %s" % (_money(tx["amount"]), tx["currency"])) if tx["currency"] != "SAR" else "", left),
+                      {"open": "spend"})
+        if st["subs"] and tx["category"] == "اشتراكات" and tx["merchant"]:
+            old = [y for y in d["tx"].values() if y["id"] != tx["id"] and y["merchant"] == tx["merchant"]
+                   and tx["at"] - 70 * 86400 < y["at"] < tx["at"]]
+            if not old:
+                send_push(uid, "اشتراك جديد", "%s بـ %s ريال كل شهر" % (tx["merchant"], _money(tx["sar"])), {"open": "spend"})
 
 
 def spend_tick(uid, force=False):
@@ -6224,6 +6461,11 @@ def _spend_tick(uid, force):
     # أول مرة: من بداية الشهر اللي فات (عشان المقارنة)
     month0 = datetime.date.today().replace(day=1)
     since = time.mktime((month0 - datetime.timedelta(days=1)).replace(day=1).timetuple()) if first else now - 40 * 86400
+    if not first and d.get("parse_v", 0) < 2:
+        # 1.35.2: صيغ مبالغ كانت تفوت (مثل «ريال سعودى 11»): نعيد قراءة رسايل آخر 40 يوم مرة وحدة.
+        # اللي انحسب قبل ما يتكرر (نفس الرقم أو _dupe)
+        d["sms_row"] = 0
+    d["parse_v"] = 2
     msgs = []
     status = d["status"]
     if st["sms"]:
@@ -6239,7 +6481,7 @@ def _spend_tick(uid, force):
     if st["mail"]:
         try:
             win = (now - since) if first else max(now - d["mail_at"], 3600) + 900
-            got = spend_mail_fetch(win)
+            got = spend_mail_fetch(win, st.get("extra_senders") or [])
             known = set(d["tx"]) | set(d.get("seen_mail", []))
             got = [m for m in got if m["id"] not in known]
             d["seen_mail"] = (d.get("seen_mail", []) + [m["id"] for m in got])[-3000:]
@@ -6411,7 +6653,7 @@ def spend_context(u):
             b["amount"] += t["sar"]
     sources = [{"title": b["name"], "kind": "bank",
                 "subject": "%d عملية هالشهر" % b["count"], "note": "المجموع %s ريال" % _money(b["amount"]),
-                "account": "رسايل SMS" if b["src"] == "sms" else "الإيميل"} for b in sorted(banks.values(), key=lambda x: -x["amount"])]
+                "account": "الإيميل" if b["src"] == "mail" else "رسايل SMS"} for b in sorted(banks.values(), key=lambda x: -x["amount"])]
     lines = ["الشهر الحالي (%s، %d يوم): المجموع %s ريال من %d عملية." % (s["month"], s["days"], _money(s["total"]), s["count"])]
     if s["change"] is not None:
         lines.append("نفس الفترة من الشهر اللي فات: %s ريال (%+d٪)." % (_money(s["prev"]), s["change"]))
