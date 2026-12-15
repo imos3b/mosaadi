@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.39.0"
+VERSION = "1.40.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -1505,6 +1505,8 @@ class Gateway(BaseHTTPRequestHandler):
         title = urllib.parse.unquote(self.headers.get("X-Chat-Title", ""))[:80]
         job = Job(u["id"], title, self.headers.get("X-Conversation", "")[:64])
         job.temporary = self.headers.get("X-Temporary") == "1"
+        # الجهاز اللي سأل (بصمة رمز التنبيه): تنبيه «الرد جاهز» يروح له بس، مو لكل أجهزتك
+        job.device = re.sub(r"[^0-9a-f]", "", self.headers.get("X-Device", "").lower())[:32]
         try:
             msgs = json.loads(data).get("messages") or []
             last = next((m for m in reversed(msgs) if m.get("role") == "user"), {})
@@ -1959,6 +1961,10 @@ class Gateway(BaseHTTPRequestHandler):
             with open(tmp, "wb") as f:
                 f.write(data)
             os.replace(tmp, path)
+            # تغيّر شي فعلاً؟ نقول لأجهزتك الثانية تزامن الحين (مو الجهاز اللي رفع)
+            if _backup_print(new) != _backup_print(old):
+                dev = re.sub(r"[^0-9a-f]", "", (urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("device") or [""])[0])[:32]
+                threading.Thread(target=send_sync, args=(u["id"], dev), daemon=True).start()
             return self.reply(200, {"size": n, "at": int(os.path.getmtime(path))})
         if method == "DELETE":
             if os.path.exists(path):
@@ -2648,12 +2654,74 @@ def send_unifiedpush(u, title, body, extra=None):
     return sent
 
 
-def send_push(user_id, title, body, extra=None):
-    """يرسل لكل أجهزته: الآيفون (APNs) والأندرويد (UnifiedPush). يرجع كم وصل."""
+def _backup_print(b):
+    """بصمة محتوى النسخة (بدون وقت التصدير ونوع الجهاز): نعرف فيها إذا تغيّر شي فعلاً."""
+    convs = []
+    for c in (b or {}).get("conversations") or []:
+        ms = sorted((int(m.get("createdAt", 0)), len(m.get("content") or ""), len(m.get("thinking") or ""))
+                    for m in c.get("messages") or [])
+        convs.append((ms[0][0] if ms else 0, c.get("title", ""), tuple(ms)))
+    convs.sort()
+    return hashlib.sha1(json.dumps([convs, sorted((b or {}).get("deleted", {}) or {}),
+                                    sorted((b or {}).get("deletedMessages", {}) or {})]).encode()).hexdigest()
+
+
+_SYNC_SENT = {}
+
+
+def send_sync(user_id, except_dev=""):
+    """إشعار صامت لأجهزتك الثانية: «فيه جديد، زامن». الآيفون بالخلفية (أبل تقرر متى)، والأندرويد على طول."""
+    now = time.time()
+    if now - _SYNC_SENT.get((user_id, except_dev), 0) < 3:
+        return
+    _SYNC_SENT[(user_id, except_dev)] = now
+    u = find_user_by_id(user_id)
+    if not u:
+        return
+    for e in u.get("up", []):
+        if except_dev and _dev_hash(e.get("endpoint")) == except_dev:
+            continue
+        try:
+            req = urllib.request.Request(e["endpoint"], data=json.dumps({"type": "sync"}).encode(), method="POST",
+                                         headers={"Content-Type": "application/json", "TTL": "3600", "Urgency": "normal"})
+            urllib.request.urlopen(req, timeout=15).close()
+        except Exception as err:
+            sys.stderr.write("sync push (android): %s\n" % err)
+    apns = load(CONFIG, {}).get("apns")
+    if not apns:
+        return
+    payload = json.dumps({"aps": {"content-available": 1}, "sync": 1}).encode()
+    for t in u.get("push", []):
+        if except_dev and _dev_hash(t.get("token")) == except_dev:
+            continue
+        host = "api.sandbox.push.apple.com" if t.get("env") == "sandbox" else "api.push.apple.com"
+        try:
+            subprocess.run(["curl", "-sS", "--http2", "-m", "20", "-o", "/dev/null",
+                            "-H", "authorization: bearer " + apns_jwt(apns),
+                            "-H", "apns-topic: " + apns.get("topic", "com.imosaab.mosaadi"),
+                            "-H", "apns-push-type: background", "-H", "apns-priority: 5",
+                            "--data-binary", "@-", "https://%s/3/device/%s" % (host, t["token"])],
+                           input=payload, capture_output=True, timeout=30)
+        except Exception as err:
+            sys.stderr.write("sync push (ios): %s\n" % err)
+
+
+def _dev_hash(s):
+    return hashlib.sha256((s or "").encode()).hexdigest()[:32]
+
+
+def send_push(user_id, title, body, extra=None, only=""):
+    """يرسل لكل أجهزته: الآيفون (APNs) والأندرويد (UnifiedPush). يرجع كم وصل.
+    only: بصمة جهاز واحد (الجهاز اللي سأل)؛ لو ما لقيناه نرسل للكل."""
     apns = load(CONFIG, {}).get("apns")
     u = find_user_by_id(user_id)
     if not u:
         return 0
+    if only:
+        ios = [t for t in u.get("push", []) if _dev_hash(t.get("token")) == only]
+        ups = [e for e in u.get("up", []) if _dev_hash(e.get("endpoint")) == only]
+        if ios or ups:
+            u = dict(u, push=ios, up=ups)
     up_sent = send_unifiedpush(u, title, body, extra) if u.get("up") else 0
     if not apns or not u.get("push"):
         return up_sent
