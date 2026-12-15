@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.36.0"
+VERSION = "1.39.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -41,6 +41,7 @@ import secrets
 import select
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -269,18 +270,27 @@ def home_public_ip():
     return ip
 
 
+class BodyTooLarge(Exception):
+    pass
+
+
+BODY_MAX = 40 << 20        # أكبر رفع (ملف 25MB بـ base64 + هامش)
+BODY_MAX_PUBLIC = 8 << 10  # الطلبات بدون تسجيل (الربط): صغيرة
+
+
 class Gateway(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "PrivateAI-Gateway/1"
+    timeout = 300   # اتصال بطيء ما يحجز خيط للأبد
 
     def handle(self):
         try:
             super().handle()
-        except (ConnectionResetError, BrokenPipeError, TimeoutError):
+        except (ConnectionResetError, BrokenPipeError, TimeoutError, BodyTooLarge):
             pass  # الجوال قفل الاتصال: عادي
 
-    def log_message(self, fmt, *args):  # سجل مختصر بدون المفاتيح
-        sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
+    def log_message(self, fmt, *args):  # سجل مختصر بدون المفاتيح ولا نص البحث (?q=...)
+        sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), re.sub(r"\?\S*", "", fmt % args)))
 
     # ── ردود جاهزة ──
     def reply(self, code, obj):
@@ -296,7 +306,19 @@ class Gateway(BaseHTTPRequestHandler):
         self.reply(code, {"error": message})
 
     def body(self):
-        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        public = urllib.parse.urlsplit(self.path).path == "/gateway/pair"
+        if n < 0 or n > (BODY_MAX_PUBLIC if public else BODY_MAX):
+            # كبير مرة: نرفض بدون ما نقراه، ونقفل الاتصال
+            self.close_connection = True
+            try:
+                self.reply(413, {"error": "الطلب كبير مرة."})
+            except Exception:
+                pass
+            raise BodyTooLarge()
         return self.rfile.read(n) if n else b""
 
     def user(self):
@@ -383,7 +405,7 @@ class Gateway(BaseHTTPRequestHandler):
             if path == "/gateway/pair" and method == "POST":
                 return self.pair()
             if path == "/" and method in ("GET", "HEAD"):
-                return self.reply(200, {"gateway": "PrivateAI", "ok": True, "public": self.is_public()})
+                return self.reply(200, {"gateway": "PrivateAI", "ok": True, "public": self.is_public(), "gid": gateway_id()})
 
             u = self.user()
             if not u:
@@ -476,6 +498,8 @@ class Gateway(BaseHTTPRequestHandler):
                 return self.audio_upload(u)
             if path.startswith("/gateway/jobs/"):
                 return self.job_api(u, method, path)
+            if path == "/gateway/jobs" and method == "GET":
+                return self.job_find(u)
             if path == "/gateway/pair-code" and method == "POST":
                 if u["role"] != "owner":
                     return self.error(403, "للمالك بس.")
@@ -519,8 +543,8 @@ class Gateway(BaseHTTPRequestHandler):
             if service == "ollama":
                 return self.ollama(u, method, rest)
             return self.proxy(method, upstream, rest, self.body() if method in ("POST", "PATCH") else None)
-        except (BrokenPipeError, ConnectionResetError):
-            pass  # الجوال قفل الاتصال (مثل زر الإيقاف)
+        except (BrokenPipeError, ConnectionResetError, BodyTooLarge):
+            pass  # الجوال قفل الاتصال (مثل زر الإيقاف)، أو الطلب كبير ورفضناه
         except Exception as e:  # نرجّع خطأ واضح بدل ما ينقطع الاتصال
             try:
                 self.error(500, "خطأ في البوابة: %s" % e)
@@ -891,12 +915,20 @@ class Gateway(BaseHTTPRequestHandler):
                 d = spend_load(uid)
                 st = d["settings"]
                 if act == "settings":
-                    for k in ("enabled", "sms", "mail", "subs", "weekly", "each"):
+                    for k in ("enabled", "sms", "mail", "subs", "weekly", "each", "renew"):
                         if k in req:
                             st[k] = bool(req[k])
                     for k in ("budget", "big"):
                         if k in req:
                             st[k] = max(0, min(int(_num(req[k])), 10_000_000))
+                    if isinstance(req.get("limits"), dict):
+                        # حد لكل فئة (0 = بدون حد)
+                        lim = {}
+                        for c, v in req["limits"].items():
+                            n = max(0, min(int(_num(v) or 0), 10_000_000))
+                            if c in SPEND_CATS and n:
+                                lim[c] = n
+                        st["limits"] = lim
                     if isinstance(req.get("extra_senders"), list):
                         new = [re.sub(r"[^\w .@-]", "", str(x))[:40] for x in req["extra_senders"] if str(x).strip()][:20]
                         if set(new) - set(st["extra_senders"]):
@@ -943,9 +975,14 @@ class Gateway(BaseHTTPRequestHandler):
                 # رسايل البنوك من الجوال (اختصار الآيفون أو الأندرويد): نرد على طول، والقراءة بالخلفية
                 src = "android" if req.get("src") == "android" else "iphone"
                 raw = req.get("msgs") if isinstance(req.get("msgs"), list) else [req]
+                # رسايل شركات الشحن: للشحنات بس (ما تنحسب مصروف)
+                ships_in = [x for x in raw[:2000] if isinstance(x, dict) and ship_like(str(x.get("text") or ""), str(x.get("sender") or ""))]
+                if ships_in:
+                    threading.Thread(target=ship_sms, args=(uid, ships_in), daemon=True).start()
                 msgs = spend_phone_msgs(raw[:2000], src, d["settings"].get("extra_senders") or [])
+                msgs = [m for m in msgs if not (m["bank"] == "other" and ship_like(m["text"], m["sender"]))]
                 threading.Thread(target=spend_ingest, args=(uid, msgs, src), daemon=True).start()
-                return self.reply(200, {"ok": True, "queued": len(msgs)})
+                return self.reply(200, {"ok": True, "queued": len(msgs) + len(ships_in)})
             if act == "paste":
                 msgs = spend_phone_msgs([{"text": req.get("text", "")}], "paste", [], keep_all=True)
                 if not msgs:
@@ -979,7 +1016,8 @@ class Gateway(BaseHTTPRequestHandler):
                                 "settings": d["settings"], "categories": SPEND_CATS,
                                 "cards": [dict(v, key=k) for k, v in sorted(d["cards"].items())],
                                 "banks": [{"code": b0[0], "name": b0[1]} for b0 in BANKS],
-                                "status": d["status"], "scanning": _SPEND_LOCK.locked()})
+                                "status": d["status"], "scanning": _SPEND_LOCK.locked(),
+                                "subs": spend_subs(d)})
 
     def travel_api(self, u, method):
         if u["role"] != "owner":
@@ -1371,6 +1409,8 @@ class Gateway(BaseHTTPRequestHandler):
         url = str(req.get("url", "")).strip()
         if not re.match(r"^https?://\S+$", url):
             return self.error(400, "الرابط غلط.")
+        if u["role"] != "owner" and not public_url_ok(url):
+            return self.error(400, "الرابط لموقع داخلي.")   # الأعضاء: مواقع عامة بس
         return self.reply(200, video_public(start_video(url)))
 
     # ── مقطع صوتي أو فيديو من الجوال (فويس واتساب، mp3، تسجيل…): Whisper يسمعه ──
@@ -1510,6 +1550,24 @@ class Gateway(BaseHTTPRequestHandler):
             job.detached = True   # الجوال راح: الرد يكمّل، ولما يخلص ينرسل تنبيه
             if job.done:
                 job.after_done()
+
+    def job_find(self, u):
+        """آخر رد لمحادثة (بعد وقت سؤالك): لو التطبيق ضيّع الرد وهو بالخلفية، يرجّعه من هنا."""
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        conv = (q.get("conversation") or [""])[0][:64]
+        try:
+            since = float((q.get("since") or ["0"])[0])
+        except ValueError:
+            since = 0.0
+        if not conv:
+            return self.error(400, "conversation مطلوب.")
+        with JOBS_LOCK:
+            found = [j for j in JOBS.values()
+                     if j.user == u["id"] and j.conversation == conv and not j.cancelled and j.created >= since - 5]
+        if not found:
+            return self.reply(200, {"job": None})
+        job = max(found, key=lambda j: j.created)
+        return self.reply(200, {"job": job.state()})
 
     def job_api(self, u, method, path):
         parts = path[len("/gateway/jobs/"):].split("/")
@@ -1665,10 +1723,11 @@ class Gateway(BaseHTTPRequestHandler):
         result, err = redeem(code, str(req.get("device", ""))[:40], self.client_ip(),
                              str(req.get("device_id", ""))[:64])
         if err:
-            sys.stderr.write("pair failed: raw=%r\n" % raw)
+            sys.stderr.write("pair failed\n")
             return self.error(403, err)
         user = next(x for x in load(USERS, {"users": []})["users"] if x["id"] == result["user"]["id"])
         result["services"] = services(user)
+        result["gid"] = gateway_id()
         self.reply(200, result)
 
     # ── التحديث بضغطة: ننزّل النسخة الجديدة، نتأكد إنها سليمة، ونعيد التشغيل ──
@@ -1707,7 +1766,7 @@ class Gateway(BaseHTTPRequestHandler):
         threading.Timer(1.0, lambda: os._exit(0)).start()
 
     def me(self, u):
-        self.reply(200, {"user": public(u), "services": services(u), "settings": shared_settings(u), "memory": u.get("memory", ""), "memory_items": public_items(mem_items(u)),
+        self.reply(200, {"gid": gateway_id(), "user": public(u), "services": services(u), "settings": shared_settings(u), "memory": u.get("memory", ""), "memory_items": public_items(mem_items(u)),
             "memory_proposal": u.get("mem_proposal"), "learned": u.get("learned"), "claude": {
             "shared": bool(shared_claude_key()), "own_key": bool(u.get("claude_key")),
             "limit": None if u["role"] == "owner" or u.get("claude_key") else u.get("claude_limit", CLAUDE_DEFAULT_LIMIT),
@@ -2396,7 +2455,14 @@ def extract_text(name, data):
     if ext in ("docx", "docm", "dotx", "xlsx", "xlsm", "pptx", "pptm", "epub", "odt", "ods", "odp"):
         z = zipfile.ZipFile(io.BytesIO(data))
         names = z.namelist()
-        read = lambda n: z.read(n).decode("utf-8", "replace")
+        budget = [80 << 20]   # حد اللي نفكّه: ملف صغير ممكن ينفك لجيجات (zip bomb)
+
+        def read(n):
+            size = z.getinfo(n).file_size
+            if size > (40 << 20) or size > budget[0]:
+                raise ValueError("الملف كبير مرة بعد فك الضغط.")
+            budget[0] -= size
+            return z.read(n).decode("utf-8", "replace")
         if ext.startswith("doc"):
             parts = ["word/document.xml"] + sorted(n for n in names if re.match(r"word/(footnotes|endnotes)\.xml", n))
             return "\n\n".join(_xml_text(read(n)) for n in parts if n in names), 1
@@ -4354,6 +4420,157 @@ def tracking_from_links(links):
     return None, (links[0] if links else None)
 
 
+CARRIER_AWB = re.compile(r"(?:smsa|aramex|naqel|spl|saudi ?post|aymakan|imile|j&t|jt ?express|dhl|fedex|ups|ajex|thabit|zajil|"
+                         r"awb|tracking|waybill|شحنة|رقم التتبع|بوليصة)[^0-9A-Z]{0,40}([A-Z]{0,3}\d{9,22}[A-Z]{0,2})", re.I)
+
+
+def resolve_track_link(link):
+    """زر «Track Shipment» غالباً رابط تحويل (ضغطات الإيميل): نتبعه لين نوصل صفحة شركة الشحن ونطلّع رقم البوليصة.
+    مواقع عامة بس، ونقرأ أول 200KB."""
+    if not link or not public_url_ok(link):
+        return None, link
+    try:
+        req = urllib.request.Request(link, headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 "
+                                                                  "(KHTML, like Gecko) Version/17.0 Safari/605.1.15"})
+        with _PUBLIC_OPENER.open(req, timeout=20) as r:
+            final = r.geturl()
+            body = r.read(200_000).decode("utf-8", "replace")
+    except Exception as e:
+        sys.stderr.write("track link: %s\n" % e)
+        return None, link
+    num, _ = tracking_from_links([final])
+    if num:
+        return num, final
+    m = CARRIER_AWB.search(re.sub(r"<[^>]+>", " ", body))
+    return (m.group(1) if m else None), final
+
+
+def ship_status(s):
+    """حالة الشحنة بكلمات ثابتة (الحالة الحية والتنبيهات تعتمد عليها)."""
+    t = (s or "").strip().lower()
+    if not t:
+        return ""
+    if re.search(r"(out for delivery|خرج|مع المندوب|للمندوب|في الطريق إليك|قيد التوصيل|on (its|the) way to you|with (the )?courier|"
+                 r"سيتم (ال)?(توصيل|تسليم)|will be delivered today|delivering today|اليوم بين)", t):
+        return "خرجت للتوصيل"
+    if re.search(r"(delivered|وصل|(?<!ي)تم (ال)?(توصيل|تسليم)|استلمت|تم استلام)", t):
+        return "وصلت"
+    if re.search(r"(pick ?up|جاهزة للاستلام|available for)", t):
+        return "جاهزة للاستلام"
+    if re.search(r"(delay|تأخ|exception|مشكلة|failed|ما قدروا)", t):
+        return "تأخرت"
+    if re.search(r"(transit|في الطريق|on the way|customs|جمارك|arrived at)", t):
+        return "في الطريق"
+    if re.search(r"(shipped|انشحن|dispatched|شُحن|تم الشحن)", t):
+        return "انشحنت"
+    return s.strip()[:40]
+
+
+# ── رسايل شركات الشحن (من الجوال): تحدّث الشحنة والحالة الحية على طول ──
+CARRIERS = [("سمسا", r"smsa|سمسا"), ("أرامكس", r"aramex|[اأ]رامكس"), ("البريد السعودي", r"\bspl\b|saudi ?post|سبل|البريد السعودي"),
+            ("ناقل", r"naqel|ناقل"), ("أي مكان", r"aymakan|[اأ]ي ?مكان"), ("iMile", r"imile|[اآ]ي ?مايل"),
+            ("J&T", r"j&t|j ?& ?t express|jt ?express|جي ?[اآ]ند ?تي"), ("DHL", r"\bdhl\b"), ("زاجل", r"zajil|زاجل"),
+            ("ثابت", r"thabit|ثابت"), ("Ajex", r"ajex"), ("UPS", r"\bups\b"), ("FedEx", r"fedex"), ("Redbox", r"redbox"),
+            ("Flow", r"\bflow\b"), ("Shipa", r"shipa")]
+SHIP_CUE = re.compile(r"(شحن|الشحنة|شحنتك|طرد|طلبك|المندوب|بوليصة|shipment|parcel|package|courier|awb|waybill|tracking|delivery)", re.I)
+
+
+def ship_carrier(sender, text):
+    for name, pat in CARRIERS:
+        if re.search(pat, sender or "", re.I) or re.search(pat, (text or "")[:400], re.I):
+            return name
+    return ""
+
+
+def ship_like(text, sender=""):
+    """رسالة شركة شحن؟ (مو رسالة بنك ولا رمز تحقق لحاله)"""
+    if ship_carrier(sender, text) or (SHIP_CUE.search(text or "") and ship_awb(text)):
+        return True
+    # «سيتم تسليم شحنتك اليوم» بدون رقم: بس لو الكلمة شحنة/طرد (مو «طلبك» من تطبيقات الأكل)
+    return bool(re.search(r"(شحن|طرد|shipment|parcel|package)", text or "", re.I)
+                and ship_status(text) in ("خرجت للتوصيل", "وصلت"))
+
+
+def ship_awb(text):
+    """رقم البوليصة من نص الرسالة (مو رقم جوال ولا رمز تحقق)."""
+    num, _ = tracking_from_links(re.findall(r"https?://\S+", text or ""))
+    if num:
+        return num.upper()
+    best = ""
+    for m in re.finditer(r"(?<![\w])([A-Z]{0,3}\d{8,22}[A-Z]{0,2})(?![\w])", text or "", re.I):
+        n = m.group(1).upper()
+        digits = re.sub(r"\D", "", n)
+        if re.fullmatch(r"(0?5\d{8}|9665\d{8}|966\d{8,9}|800\d{7}|9200\d{5}|920\d{6})", digits):
+            continue   # أرقام جوالات وخدمة عملاء
+        if len(n) > len(best):
+            best = n
+    return best
+
+
+def ship_sms(uid, items):
+    """items: [{"text","sender","at"}] من الجوال. يرجع الجديد (للتنبيه)."""
+    path = _mem_file(uid, "shipments")
+    ships = load(path, [])
+    now = int(time.time())
+    news, changed, new_num = [], False, False
+    for it in items:
+        text = str(it.get("text") or "")[:1500]
+        sender = str(it.get("sender") or "")[:40]
+        if not ship_like(text, sender):
+            continue
+        carrier = ship_carrier(sender, text)
+        num = ship_awb(text)
+        status = ship_status(text) if re.search(r"(خرج|المندوب|توصيل|تسليم|استلام|وصل|deliver|transit|في الطريق|shipped|انشحن|"
+                                                r"pick ?up|جاهزة|تأخ|delay|جمارك|customs)", text, re.I) else ""
+        vendor = ""
+        m = re.search(r"(?:from|من (?:متجر )?)\s*([A-Za-z][\w&.\-]{2,24})", text, re.I)
+        if m and not re.search(r"\d", m.group(1)):
+            vendor = m.group(1)
+        rec = next((x for x in ships if num and x.get("tracking") == num), None)
+        if rec is None:
+            # شحنة من الإيميل بدون رقم (مثل iHerb): نربطها بأحدث شحنة ما وصلت من نفس الشركة أو بدون شركة
+            open_ = [x for x in ships if not x.get("delivered") and now - x.get("updated", 0) < 14 * 86400
+                     and not t17_plausible(x.get("tracking", ""), True)
+                     and (not x.get("carrier") or not carrier or carrier in x["carrier"] or x["carrier"] in carrier
+                          or ship_carrier(x.get("carrier", ""), "") == carrier)]
+            if open_:
+                rec = max(open_, key=lambda x: x.get("updated", 0))
+        if rec is None:
+            if not num:
+                continue
+            rec = {"key": _key("ship", num), "vendor": vendor, "carrier": carrier, "tracking": num, "status": "",
+                   "created": now, "updated": now, "source": "sms"}
+            ships.append(rec)
+            changed = True
+        if num and not t17_plausible(rec.get("tracking", ""), True):
+            rec["tracking"] = num
+            new_num = True
+            changed = True
+        if carrier and not rec.get("carrier"):
+            rec["carrier"] = carrier
+        if vendor and not rec.get("vendor"):
+            rec["vendor"] = vendor
+        if status and status != rec.get("status"):
+            rec["status"] = status
+            rec["event"] = re.sub(r"\s+", " ", text)[:120]
+            news.append("📦 شحنة %s: %s" % (rec.get("vendor") or rec.get("carrier") or "", status))
+        if status == "وصلت":
+            rec["delivered"] = now
+        rec["updated"] = now
+        rec["sms_at"] = now
+        changed = True
+    if changed:
+        save(path, ships[-40:])
+    if new_num and load(CONFIG, {}).get("track17_key"):
+        threading.Thread(target=t17_tick, args=(uid,), daemon=True).start()
+    if news:
+        send_push(uid, "الشحنات", " · ".join(news)[:180], {"open": "bookings"})
+        u = find_user_by_id(uid)
+        if u:
+            threading.Thread(target=live_tick, args=(u,), daemon=True).start()   # الحالة الحية على طول
+    return news
+
+
 def emlx_links(root, mbox, rowid):
     """الروابط (href) من ملف الإيميل نفسه: الملخص المحفوظ في Mail ما فيه روابط."""
     m = re.match(r"^[a-z]+://([^/]+)/(.+)$", mbox or "")
@@ -4787,7 +5004,9 @@ def is_read_command(cmd):
         return False
     if re.search(r"(^|\s)(-f|--follow|-F)(\s|$)", c) and re.match(r"^(docker logs|journalctl|tail)", c):
         return False   # ما يخلص
-    if re.match(r"^find\b", c) and re.search(r"-(delete|exec|ok)", c):
+    if re.match(r"^find\b", c) and re.search(r"-(delete|exec|ok|fprint|fls)", c):
+        return False   # find يقدر يكتب ملفات (-fprintf …): هذا تغيير، يبي تأكيد
+    if re.match(r"^journalctl\b", c) and re.search(r"--(vacuum|rotate|flush|setup-keys|relinquish)", c):
         return False
     return bool(READ_CMDS.match(c))
 
@@ -5732,12 +5951,43 @@ def readlater_add(uid, item):
     return len(lst[-50:])
 
 
+def public_url_ok(url):
+    """الرابط لازم يكون لموقع عام: نمنع localhost والشبكة الداخلية وTailscale (عشان ما توصل للـ NAS والراوتر)."""
+    try:
+        u = urllib.parse.urlsplit(url)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            return False
+        infos = socket.getaddrinfo(u.hostname, u.port or (443 if u.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+    except (ValueError, OSError):
+        return False
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
+                or ip.is_unspecified or ip in ipaddress.ip_network("100.64.0.0/10")):
+            return False
+    return True
+
+
+class _PublicRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not public_url_ok(newurl):
+            raise urllib.error.URLError("redirect to a private address")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_PUBLIC_OPENER = urllib.request.build_opener(_PublicRedirects)
+
+
 def page_text(url, limit=9000):
-    """نص صفحة ويب تقريبي (بدون HTML)."""
+    """نص صفحة ويب تقريبي (بدون HTML). مواقع عامة بس، حتى بعد التحويلات."""
+    if not public_url_ok(url):
+        raise ValueError("الرابط لموقع داخلي، ما أفتحه.")
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 "
                                                              "(KHTML, like Gecko) Version/17.0 Safari/605.1.15",
                                                "Accept-Language": "ar,en;q=0.8"})
-    with urllib.request.urlopen(req, timeout=20) as r:
+    with _PUBLIC_OPENER.open(req, timeout=20) as r:
         html = r.read(3_000_000).decode("utf-8", "replace")
     title = htmllib.unescape((re.search(r"(?is)<title[^>]*>(.*?)</title>", html) or [None, ""])[1]).strip()
     body = re.sub(r"(?is)<(script|style|noscript|svg|nav|footer|header)[^>]*>.*?</\1>", " ", html)
@@ -5858,6 +6108,9 @@ def email_extras(uid, t, emails, model, force=False):
                 except Exception:
                     links = []
                 num, link = tracking_from_links(links)
+                if not num and link:
+                    # رابط تحويل (مثل زر iHerb): نتبعه ونطلّع رقم شركة الشحن
+                    num, link = resolve_track_link(link)
                 if num:
                     e["body"] = "رقم التتبع (من رابط التتبع): %s\n%s" % (num, e["body"])
                 if link:
@@ -5903,7 +6156,10 @@ def email_extras(uid, t, emails, model, force=False):
         elif kind == "shipment" and flags["shipments"]:
             vendor, carrier = _norm(x.get("vendor", ""))[:40], _norm(x.get("carrier", ""))[:30]
             tracking = re.sub(r"\s", "", str(x.get("tracking", "")))[:40]
-            status = _norm(x.get("status", ""))[:40]
+            status = ship_status(_norm(x.get("status", "")))
+            # رقم الطلب مو رقم تتبع (مثل 980974448-0): المفتاح من المتجر ورقم الطلب، والتتبع يجي من الرابط
+            if tracking and not t17_plausible(tracking, True):
+                tracking = ""
             k = _key("ship", tracking or vendor)
             old = next((s for s in ships if s["key"] == k), None)
             if old is None:
@@ -5916,12 +6172,12 @@ def email_extras(uid, t, emails, model, force=False):
                 tracking = re.sub(r"^.*?:\s*", "", (re.search(r"رقم التتبع \(من رابط التتبع\): (\S+)", src_email.get("body", "")) or [None, ""])[1])
             if src_email.get("track_link") and not old.get("link"):
                 old["link"] = src_email["track_link"][:400]
-            if tracking and not old.get("tracking"):
+            if tracking and (not old.get("tracking") or not t17_plausible(old["tracking"], True)):
                 old["tracking"] = tracking
             changed = status and status != old.get("status")
             old.update(status=status or old.get("status", ""), updated=int(time.time()),
                        eta=str(x.get("eta", ""))[:10] or old.get("eta", ""), carrier=carrier or old.get("carrier", ""))
-            if "وصل" in status:
+            if status == "وصلت":
                 old["delivered"] = int(time.time())
             title = "شحنة %s%s" % (vendor or "", (" · " + carrier) if carrier else "")
             if changed:
@@ -6024,6 +6280,8 @@ def spend_load(uid):
     st.setdefault("weekly", True)
     st.setdefault("each", True)      # إشعار مع كل عملية (من رسايل الجوال)
     st.setdefault("extra_senders", [])
+    st.setdefault("limits", {})      # حد لكل فئة: {"مطاعم وتوصيل": 2000}
+    st.setdefault("renew", True)     # تنبيه قبل تجديد الاشتراك بيوم
     d.setdefault("sent", {})
     d.setdefault("status", {})
     return d
@@ -6538,6 +6796,27 @@ def _spend_tick(uid, force):
                     d["sent"][key] = int(now)
                     send_push(uid, "وصلت %d٪ من ميزانية الشهر" % lvl,
                               "صرفت %s من %s ريال" % (_money(s["total"]), _money(st["budget"])), {"open": "spend"})
+        # حد كل فئة: تنبيه عند 80٪ وعند ما تتعداه
+        for x in s.get("limits", []):
+            for lvl in (80, 100):
+                key = "limit-%s-%s-%d" % (mk, x["name"], lvl)
+                if x["spent"] >= x["limit"] * lvl / 100 and key not in d["sent"]:
+                    d["sent"][key] = int(now)
+                    if lvl == 100:
+                        send_push(uid, "تعدّيت حد %s" % x["name"], "صرفت %s من %s ريال" % (_money(x["spent"]), _money(x["limit"])),
+                                  {"open": "spend"})
+                    else:
+                        send_push(uid, "قربت من حد %s" % x["name"], "صرفت %d٪ (%s من %s ريال)، وباقي %d يوم" % (
+                            round(x["spent"] / x["limit"] * 100), _money(x["spent"]), _money(x["limit"]), s["days_left"]),
+                                  {"open": "spend"})
+        # اشتراك يتجدد بكرة
+        if st.get("renew", True):
+            for sub in spend_subs(d):
+                due = sub["next"] - now
+                key = "renew-%s-%s" % (sub["name"], time.strftime("%Y-%m-%d", time.localtime(sub["next"])))
+                if 6 * 3600 <= due <= 36 * 3600 and key not in d["sent"]:
+                    d["sent"][key] = int(now)
+                    send_push(uid, "%s يتجدد بكرة" % sub["name"], "بـ %s ريال" % _money(sub["amount"]), {"open": "spend"})
         dt = datetime.datetime.now()
         wk = "week-%s" % dt.strftime("%G-%V")
         if st["weekly"] and dt.weekday() == 4 and dt.hour >= 20 and wk not in d["sent"]:
@@ -6620,6 +6899,9 @@ def spend_summary(d, month=None):
            "count": len(cur),
            "transfers": round(sum(t["sar"] for t in d["tx"].values() if t["type"] == "transfer_out" and ts(start) <= t["at"] < ts(end)), 2),
            "approx": any(t.get("approx") for t in cur)}
+    lims = d["settings"].get("limits") or {}
+    out["limits"] = [{"name": c, "limit": lim, "spent": round(max(cats.get(c, 0), 0), 2)}
+                     for c, lim in sorted(lims.items(), key=lambda kv: SPEND_CATS.index(kv[0]) if kv[0] in SPEND_CATS else 99)]
     warn = None
     if current and budget and total > budget:
         warn = "تجاوزت ميزانية الشهر بـ %s ريال." % _money(total - budget)
@@ -6630,6 +6912,49 @@ def spend_summary(d, month=None):
         warn = "صرفك أعلى من العادة بـ %d٪%s." % (change, ("، وأغلبه %s" % top) if top else "")
     out["warn"] = warn
     return out
+
+
+def _sub_key(name):
+    return re.sub(r"[\W\d_]+", "", (name or "").lower())[:20]
+
+
+def spend_subs(d):
+    """الاشتراكات: نفس المحل يتكرر كل شهر (أو كل سنة) بمبلغ قريب، أو عملية مصنّفة «اشتراكات»."""
+    now = time.time()
+    groups = {}
+    for t in d["tx"].values():
+        if not spend_counted(d, t) or t["type"] == "refund" or not t.get("merchant"):
+            continue
+        k = _sub_key(t["merchant"])
+        if len(k) >= 3:
+            groups.setdefault(k, []).append(t)
+    out = []
+    for k, ts_ in groups.items():
+        ts_.sort(key=lambda t: t["at"])
+        last = ts_[-1]
+        if now - last["at"] > 400 * 86400:
+            continue
+        near = lambda a, b: abs(a - b) <= max(2, 0.15 * max(a, b))
+        gaps = [(b["at"] - a["at"]) / 86400 for a, b in zip(ts_, ts_[1:]) if near(a["sar"], b["sar"])]
+        monthly = [g for g in gaps if 25 <= g <= 35]
+        yearly = [g for g in gaps if 350 <= g <= 380]
+        tagged = last["category"] == "اشتراكات"
+        if monthly and now - last["at"] <= 40 * 86400:
+            period, days = "month", sum(monthly) / len(monthly)
+        elif yearly and now - last["at"] <= 380 * 86400:
+            period, days = "year", 365
+        elif tagged and now - last["at"] <= 35 * 86400:
+            period, days = "month", 30
+        else:
+            continue
+        nxt = last["at"] + days * 86400
+        while nxt < now - 86400:
+            nxt += days * 86400
+        out.append({"name": last["merchant"], "amount": round(last["sar"], 2), "period": period,
+                    "last": int(last["at"]), "next": int(nxt), "new": len(ts_) == 1,
+                    "bank": last.get("bank_name", "")})
+    out.sort(key=lambda x: x["next"])
+    return out[:40]
 
 
 def spend_public_tx(d, t):
@@ -6665,9 +6990,13 @@ def spend_context(u):
     lines.append("الشهر اللي فات كامل (%s): %s ريال، أكثر شي %s." % (p["month"], _money(p["total"]), "، ".join(c["name"] for c in p["cats"][:3])))
     if s["transfers"]:
         lines.append("حوالات طالعة (ما تنحسب في المصروف): %s ريال." % _money(s["transfers"]))
-    subs = [t for t in d["tx"].values() if t["category"] == "اشتراكات" and t["at"] >= time.time() - 35 * 86400]
+    subs = spend_subs(d)
     if subs:
-        lines.append("الاشتراكات آخر شهر: " + "، ".join("%s %s" % (t["merchant"] or "؟", _money(t["sar"])) for t in subs[:10]))
+        lines.append("الاشتراكات: " + "، ".join("%s %s%s (التجديد %s)" % (
+            x["name"], _money(x["amount"]), " بالسنة" if x["period"] == "year" else "",
+            time.strftime("%m-%d", time.localtime(x["next"]))) for x in subs[:12]))
+    for x in s.get("limits", []):
+        lines.append("حد %s: %s من %s ريال." % (x["name"], _money(x["spent"]), _money(x["limit"])))
     return {"summary": {k: s[k] for k in ("month", "days", "days_left", "total", "prev", "change", "budget", "cats", "warn", "count")},
             "text": "\n".join(lines), "sources": sources}
 
@@ -8120,7 +8449,10 @@ def email_quick_worker():
             t = next((x for x in u.get("tasks", []) if x.get("kind") == "email" and x.get("enabled")), None)
             if not t or not (t.get("shipments") or t.get("bookings")) or t.get("running_since"):
                 continue
-            if time.time() - (load(_mem_file(u["id"], "email-quick"), {}).get("at") or 0) < 2 * 3600:
+            # شحنة للحين ما وصلت: نشيك كل ٣٠ دقيقة (عشان «خرجت للتوصيل» تطلع بوقتها)، وإلا كل ساعتين
+            active = any(not x.get("delivered") and time.time() - x.get("updated", 0) < 10 * 86400
+                         for x in load(_mem_file(u["id"], "shipments"), []))
+            if time.time() - (load(_mem_file(u["id"], "email-quick"), {}).get("at") or 0) < (1800 if active else 2 * 3600):
                 continue
             h = datetime.datetime.now().hour
             if h < 7 or h >= 23:   # بالليل ننام
@@ -8238,7 +8570,7 @@ def live_items(u):
                         "line1": b.get("details", ""), "line2": "", "leaveAt": 0, "end": int(st + 10 * 60)})
     for s in load(_mem_file(uid, "shipments"), []):
         st = s.get("status", "")
-        if "للتوصيل" in st and not s.get("delivered") and now - s.get("updated", 0) < 12 * 3600:
+        if ship_status(st) == "خرجت للتوصيل" and not s.get("delivered") and now - s.get("updated", 0) < 12 * 3600:
             out.append({"id": "s-" + s["key"], "kind": "shipment", "icon": "shippingbox.fill",
                         "title": "شحنة %s" % s.get("vendor", ""), "subtitle": s.get("carrier", ""),
                         "left": "", "right": "", "leftSub": "", "rightSub": "", "dep": 0, "arr": 0,
@@ -8451,6 +8783,18 @@ def learn_now(job):
                             "at": int(time.time())}
     update_user(job["user"], do)
     EMBED_EVENT.set()
+
+
+def gateway_id():
+    """رقم ثابت للبوابة: الجوال يتأكد منه قبل ما يرسل المفتاح لعنوان البيت (http)، عشان سيرفر ثاني بنفس العنوان في شبكة غريبة ما ياخذه."""
+    cfg = load(CONFIG, {})
+    if not cfg.get("gid"):
+        with LOCK:
+            cfg = load(CONFIG, {})
+            if not cfg.get("gid"):
+                cfg["gid"] = secrets.token_hex(8)
+                save(CONFIG, cfg)
+    return cfg["gid"]
 
 
 def shared_settings(u):
