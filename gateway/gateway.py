@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.41.0"
+VERSION = "1.41.1"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -1510,7 +1510,7 @@ class Gateway(BaseHTTPRequestHandler):
         if method == "POST":
             if u["role"] != "owner":
                 return self.error(403, "الإعدادات لصاحب البوابة بس.")
-            req = self.body()
+            req = json.loads(self.body() or b"{}")
             if req.get("model") in IMAGE_MODELS:
                 cfg["model"] = req["model"]
             if isinstance(req.get("family"), bool):
@@ -1531,7 +1531,7 @@ class Gateway(BaseHTTPRequestHandler):
         cfg = image_cfg()
         if u["role"] != "owner" and not cfg.get("family"):
             return self.error(403, "الرسم لصاحب البوابة بس. يقدر يفتحه للعائلة من الإعدادات.")
-        req = self.body()
+        req = json.loads(self.body() or b"{}")
         prompt = str(req.get("prompt") or "").strip()[:1500]
         if not prompt:
             return self.error(400, "وش تبي أرسم؟")
