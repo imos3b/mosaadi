@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.41.1"
+VERSION = "1.41.2"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -1543,8 +1543,7 @@ class Gateway(BaseHTTPRequestHandler):
         if u["role"] != "owner" and not image_prompt_ok(prompt):
             return self.error(400, "ما أقدر أرسم هالطلب.")
         w, h = IMAGE_SIZES.get(req.get("size") or cfg["size"], IMAGE_SIZES["square"])
-        en = image_prompt_en(prompt, edit=bool(src))
-        body = {"model": model, "prompt": en, "stream": True, "keep_alive": "5m",
+        body = {"model": model, "prompt": prompt, "stream": True, "keep_alive": "5m",
                 "width": w, "height": h, "options": {}}
         if isinstance(req.get("seed"), int):
             body["options"]["seed"] = req["seed"]
@@ -1563,29 +1562,61 @@ class Gateway(BaseHTTPRequestHandler):
 
         t0 = time.time()
         img = None
+        # Ollama يشتغل بخيط لحاله، وإحنا نرسل للجوال سطر كل ١٠ ثواني عشان الاتصال ما ينقطع
+        # (تحميل موديل الصور أول مرة ممكن ياخذ دقايق بدون ولا كلمة)
+        import queue as _q
+        q = _q.Queue()
+
+        def run():
+            got = None
+            try:
+                # الطلب بالعربي ← وصف إنجليزي (هنا عشان الجوال يوصله «يرسم» على طول)
+                body["prompt"] = image_prompt_en(prompt, edit=bool(src))
+                en_ = body["prompt"]
+                req2 = urllib.request.Request(base + "/api/generate", data=json.dumps(body).encode(),
+                                              headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req2, timeout=900) as r:
+                    for raw in r:
+                        try:
+                            o = json.loads(raw)
+                        except ValueError:
+                            continue
+                        if o.get("error"):
+                            raise RuntimeError(o["error"])
+                        if o.get("total"):
+                            q.put(("step", int(o.get("completed") or 0), int(o["total"])))
+                        got = o.get("image") or (o.get("images") or [None])[0] or got
+                if not got:
+                    b2 = json.dumps({"model": model, "prompt": en_, "size": "%dx%d" % (w, h), "response_format": "b64_json"}).encode()
+                    with urllib.request.urlopen(urllib.request.Request(base + "/v1/images/generations", data=b2,
+                                                                       headers={"Content-Type": "application/json"}), timeout=900) as r:
+                        got = ((json.loads(r.read()).get("data") or [{}])[0]).get("b64_json")
+                q.put(("img", got))
+            except urllib.error.HTTPError as e:
+                q.put(("err", "%s %s" % (e.code, e.read()[:200].decode("utf-8", "replace"))))
+            except Exception as e:
+                q.put(("err", str(e)))
+
+        threading.Thread(target=run, daemon=True).start()
         try:
-            out({"status": "يرسم", "prompt_en": en})
-            req2 = urllib.request.Request(base + "/api/generate", data=json.dumps(body).encode(),
-                                          headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req2, timeout=900) as r:
-                for raw in r:
-                    try:
-                        o = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if o.get("error"):
-                        raise RuntimeError(o["error"])
-                    if o.get("total"):
-                        out({"step": int(o.get("completed") or 0), "total": int(o["total"])})
-                    got = o.get("image") or (o.get("images") or [None])[0]
-                    if got:
-                        img = got
-            if not img:
-                # احتياط: الواجهة المتوافقة مع OpenAI
-                b2 = json.dumps({"model": model, "prompt": en, "size": "%dx%d" % (w, h), "response_format": "b64_json"}).encode()
-                with urllib.request.urlopen(urllib.request.Request(base + "/v1/images/generations", data=b2,
-                                                                   headers={"Content-Type": "application/json"}), timeout=900) as r:
-                    img = ((json.loads(r.read()).get("data") or [{}])[0]).get("b64_json")
+            out({"status": "يرسم"})
+            err = None
+            while True:
+                try:
+                    ev = q.get(timeout=10)
+                except _q.Empty:
+                    out({"ping": int(time.time() - t0)})
+                    continue
+                if ev[0] == "step":
+                    out({"step": ev[1], "total": ev[2]})
+                elif ev[0] == "img":
+                    img = ev[1]
+                    break
+                else:
+                    err = ev[1]
+                    break
+            if err:
+                raise RuntimeError(err)
             if not img:
                 raise RuntimeError("الموديل ما رجّع صورة")
             out({"done": True, "image": img, "model": IMAGE_MODELS[model][0], "w": w, "h": h,
