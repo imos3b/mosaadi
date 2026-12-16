@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.45.0"
+VERSION = "1.45.1"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -1628,6 +1628,7 @@ class Gateway(BaseHTTPRequestHandler):
             return self.error(400, "ما أقدر أرسم هالطلب.")
         w, h = IMAGE_SIZES.get(req.get("size") or cfg["size"], IMAGE_SIZES["square"])
         jid = secrets.token_hex(8)
+        conv = re.sub(r"[^0-9A-Za-z_-]", "", str(req.get("conversation") or ""))[:40]
         job = {"user": u["id"], "id": jid, "status": "يرسم", "step": 0, "total": 0, "done": False,
                "image": None, "error": None, "model": IMAGE_MODELS[cfg["model"]][0], "w": w, "h": h,
                "secs": 0, "started": time.time()}
@@ -1696,7 +1697,9 @@ class Gateway(BaseHTTPRequestHandler):
                 except OSError:
                     pass
                 if job["image"]:
-                    send_push(uid, "الصورة جاهزة", prompt[:80], {"open": "chat"})
+                    # يفتح نفس المحادثة لما تضغط التنبيه
+                    send_push(uid, "الصورة جاهزة", prompt[:80],
+                              {"conversation": conv} if conv else {"open": "chat"})
 
         threading.Thread(target=worker, daemon=True).start()
         return self.reply(200, {"id": jid})
