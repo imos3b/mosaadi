@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.41.2"
+VERSION = "1.42.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -42,6 +42,8 @@ import select
 import shlex
 import shutil
 import socket
+import tempfile
+import contextlib
 import subprocess
 import sys
 import threading
@@ -1537,8 +1539,8 @@ class Gateway(BaseHTTPRequestHandler):
             return self.error(400, "وش تبي أرسم؟")
         src = req.get("image")   # base64: تعديل صورة
         model = cfg["model"]
-        if model not in image_installed():
-            return self.error(409, "موديل الصور %s مو منزّل على الماك. نزّله من الإعدادات ← الصور." % IMAGE_MODELS[model][0])
+        if not mflux_bin():
+            return self.error(409, "الرسم يحتاج mflux على الماك. ثبّته بالطرفية: uv tool install mflux (الخطوات في MAC-STUDIO.md)")
         # للعائلة: فحص الطلب قبل ما يرسم
         if u["role"] != "owner" and not image_prompt_ok(prompt):
             return self.error(400, "ما أقدر أرسم هالطلب.")
@@ -1568,34 +1570,50 @@ class Gateway(BaseHTTPRequestHandler):
         q = _q.Queue()
 
         def run():
-            got = None
+            # Ollama شال الرسم (من 0.32.6)، فنرسم بـ mflux (MLX على الماك) بنفس الموديل FLUX.2 Klein
+            tmp = os.path.join(tempfile.gettempdir(), "mosaadi-img-%s.png" % secrets.token_hex(6))
             try:
-                # الطلب بالعربي ← وصف إنجليزي (هنا عشان الجوال يوصله «يرسم» على طول)
-                body["prompt"] = image_prompt_en(prompt, edit=bool(src))
-                en_ = body["prompt"]
-                req2 = urllib.request.Request(base + "/api/generate", data=json.dumps(body).encode(),
-                                              headers={"Content-Type": "application/json"})
-                with urllib.request.urlopen(req2, timeout=900) as r:
-                    for raw in r:
-                        try:
-                            o = json.loads(raw)
-                        except ValueError:
+                if src:
+                    raise RuntimeError("تعديل الصور للحين مو متوفر. اكتب وصف كامل للصورة اللي تبيها وأرسمها من جديد.")
+                bin_ = mflux_bin()
+                if not bin_:
+                    raise RuntimeError("الرسم يحتاج mflux على الماك. ثبّته بالطرفية: uv tool install mflux "
+                                       "(الخطوات في MAC-STUDIO.md)")
+                en_ = image_prompt_en(prompt)
+                cmd = [bin_, "--model", "flux2-klein-4b", "--model-path", MFLUX_REPO, "--prompt", en_,
+                       "--steps", "4", "--width", str(w), "--height", str(h), "--output", tmp]
+                if isinstance(req.get("seed"), int):
+                    cmd += ["--seed", str(req["seed"])]
+                p_ = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                      env=dict(os.environ, PATH=os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin"))
+                tail, buf = [], b""
+                while True:
+                    ch = p_.stderr.read(256)
+                    if not ch:
+                        break
+                    buf += ch
+                    parts = re.split(rb"[\r\n]", buf)
+                    buf = parts.pop()
+                    for part in parts:
+                        line = part.decode("utf-8", "replace").strip()
+                        if not line:
                             continue
-                        if o.get("error"):
-                            raise RuntimeError(o["error"])
-                        if o.get("total"):
-                            q.put(("step", int(o.get("completed") or 0), int(o["total"])))
-                        got = o.get("image") or (o.get("images") or [None])[0] or got
-                if not got:
-                    b2 = json.dumps({"model": model, "prompt": en_, "size": "%dx%d" % (w, h), "response_format": "b64_json"}).encode()
-                    with urllib.request.urlopen(urllib.request.Request(base + "/v1/images/generations", data=b2,
-                                                                       headers={"Content-Type": "application/json"}), timeout=900) as r:
-                        got = ((json.loads(r.read()).get("data") or [{}])[0]).get("b64_json")
-                q.put(("img", got))
-            except urllib.error.HTTPError as e:
-                q.put(("err", "%s %s" % (e.code, e.read()[:200].decode("utf-8", "replace"))))
+                        tail = (tail + [line])[-6:]
+                        m_ = re.search(r"(\d+)/(\d+)", line)
+                        if m_ and 0 < int(m_.group(2)) <= 200:
+                            q.put(("step", int(m_.group(1)), int(m_.group(2))))
+                rc = p_.wait(timeout=1800)
+                if rc != 0 or not os.path.exists(tmp):
+                    raise RuntimeError("mflux وقف (%s): %s" % (rc, " | ".join(tail[-2:])[:200]))
+                with open(tmp, "rb") as f:
+                    q.put(("img", base64.b64encode(f.read()).decode()))
             except Exception as e:
                 q.put(("err", str(e)))
+            finally:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
 
         threading.Thread(target=run, daemon=True).start()
         try:
@@ -3200,8 +3218,18 @@ def pick_local_model(pref=""):
     return ""
 
 
-IMAGE_MODELS = {"x/flux2-klein": ("FLUX.2 Klein", "سريع · حوالي 6GB · يرسم ويعدّل · يناسب الماك الحالي"),
-                "x/z-image-turbo": ("Z-Image Turbo", "واقعي أكثر · حوالي 12GB · للماك ستوديو")}
+IMAGE_MODELS = {"x/flux2-klein": ("FLUX.2 Klein 4B", "بـ mflux على الماك · حوالي 4.3GB · سريع ويناسب الماك الحالي")}
+MFLUX_REPO = "RunPod/FLUX.2-klein-4B-mflux-4bit"
+
+
+def mflux_bin():
+    """أداة الرسم (mflux) على الماك: uv أو pip أو brew."""
+    home = os.path.expanduser("~")
+    for c in (shutil.which("mflux-generate-flux2"), home + "/.local/bin/mflux-generate-flux2",
+              "/opt/homebrew/bin/mflux-generate-flux2", "/usr/local/bin/mflux-generate-flux2"):
+        if c and os.path.exists(c) and os.access(c, os.X_OK):
+            return c
+    return ""
 IMAGE_SIZES = {"square": (1024, 1024), "portrait": (768, 1344), "landscape": (1344, 768)}
 
 
@@ -3213,13 +3241,7 @@ def image_cfg():
 
 
 def image_installed():
-    base = load(CONFIG, {})["upstreams"]["ollama"].rstrip("/")
-    try:
-        with urllib.request.urlopen(base + "/api/tags", timeout=5) as r:
-            names = [m.get("name", "") for m in json.loads(r.read()).get("models", [])]
-    except Exception:
-        return []
-    return [k for k in IMAGE_MODELS if any(n == k or n.startswith(k + ":") for n in names)]
+    return list(IMAGE_MODELS) if mflux_bin() else []
 
 
 def image_prompt_en(prompt, edit=False):
