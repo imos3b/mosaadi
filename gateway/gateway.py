@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.40.0"
+VERSION = "1.41.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -446,6 +446,10 @@ class Gateway(BaseHTTPRequestHandler):
                 return self.skills_api(u, method)
             if path == "/gateway/spend":
                 return self.spend_api(u, method)
+            if path == "/gateway/image/settings":
+                return self.image_settings_api(u, method)
+            if path == "/gateway/image" and method == "POST":
+                return self.image_api(u)
             if path == "/gateway/travel":
                 return self.travel_api(u, method)
             if path == "/gateway/dine":
@@ -1499,6 +1503,106 @@ class Gateway(BaseHTTPRequestHandler):
             self.wfile.flush()
         except OSError:
             pass   # الجوال راح: التنزيل مكمّل بالخلفية
+
+    # ── توليد الصور على الماك (Ollama، تجريبي) ──
+    def image_settings_api(self, u, method):
+        cfg = image_cfg()
+        if method == "POST":
+            if u["role"] != "owner":
+                return self.error(403, "الإعدادات لصاحب البوابة بس.")
+            req = self.body()
+            if req.get("model") in IMAGE_MODELS:
+                cfg["model"] = req["model"]
+            if isinstance(req.get("family"), bool):
+                cfg["family"] = req["family"]
+            if req.get("size") in IMAGE_SIZES:
+                cfg["size"] = req["size"]
+            with LOCK:
+                c = load(CONFIG, {})
+                c["imagegen"] = cfg
+                save(CONFIG, c)
+        installed = image_installed()
+        return self.reply(200, dict(cfg, installed=installed,
+                                    allowed=u["role"] == "owner" or cfg.get("family", False),
+                                    models=[{"id": k, "name": v[0], "note": v[1], "installed": k in installed}
+                                            for k, v in IMAGE_MODELS.items()]))
+
+    def image_api(self, u):
+        cfg = image_cfg()
+        if u["role"] != "owner" and not cfg.get("family"):
+            return self.error(403, "الرسم لصاحب البوابة بس. يقدر يفتحه للعائلة من الإعدادات.")
+        req = self.body()
+        prompt = str(req.get("prompt") or "").strip()[:1500]
+        if not prompt:
+            return self.error(400, "وش تبي أرسم؟")
+        src = req.get("image")   # base64: تعديل صورة
+        model = cfg["model"]
+        if model not in image_installed():
+            return self.error(409, "موديل الصور %s مو منزّل على الماك. نزّله من الإعدادات ← الصور." % IMAGE_MODELS[model][0])
+        # للعائلة: فحص الطلب قبل ما يرسم
+        if u["role"] != "owner" and not image_prompt_ok(prompt):
+            return self.error(400, "ما أقدر أرسم هالطلب.")
+        w, h = IMAGE_SIZES.get(req.get("size") or cfg["size"], IMAGE_SIZES["square"])
+        en = image_prompt_en(prompt, edit=bool(src))
+        body = {"model": model, "prompt": en, "stream": True, "keep_alive": "5m",
+                "width": w, "height": h, "options": {}}
+        if isinstance(req.get("seed"), int):
+            body["options"]["seed"] = req["seed"]
+        if src:
+            body["images"] = [str(src)[:30_000_000]]
+        base = load(CONFIG, {})["upstreams"]["ollama"].rstrip("/")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+
+        def out(obj):
+            line = (json.dumps(obj, ensure_ascii=False) + "\n").encode()
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(line), line))
+            self.wfile.flush()
+
+        t0 = time.time()
+        img = None
+        try:
+            out({"status": "يرسم", "prompt_en": en})
+            req2 = urllib.request.Request(base + "/api/generate", data=json.dumps(body).encode(),
+                                          headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req2, timeout=900) as r:
+                for raw in r:
+                    try:
+                        o = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if o.get("error"):
+                        raise RuntimeError(o["error"])
+                    if o.get("total"):
+                        out({"step": int(o.get("completed") or 0), "total": int(o["total"])})
+                    got = o.get("image") or (o.get("images") or [None])[0]
+                    if got:
+                        img = got
+            if not img:
+                # احتياط: الواجهة المتوافقة مع OpenAI
+                b2 = json.dumps({"model": model, "prompt": en, "size": "%dx%d" % (w, h), "response_format": "b64_json"}).encode()
+                with urllib.request.urlopen(urllib.request.Request(base + "/v1/images/generations", data=b2,
+                                                                   headers={"Content-Type": "application/json"}), timeout=900) as r:
+                    img = ((json.loads(r.read()).get("data") or [{}])[0]).get("b64_json")
+            if not img:
+                raise RuntimeError("الموديل ما رجّع صورة")
+            out({"done": True, "image": img, "model": IMAGE_MODELS[model][0], "w": w, "h": h,
+                 "secs": round(time.time() - t0, 1)})
+        except OSError:
+            return   # الجوال راح
+        except Exception as e:
+            sys.stderr.write("image: %s\n" % e)
+            try:
+                out({"done": True, "error": "ما قدرت أرسم: %s" % str(e)[:160]})
+            except OSError:
+                return
+        try:
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except OSError:
+            pass
 
     # ── الرد يشتغل على الماك حتى لو الجوال انقطع (يطلع من التطبيق، تتغيّر الشبكة…) ──
     def chat_job(self, u, upstream, data):
@@ -3063,6 +3167,57 @@ def pick_local_model(pref=""):
         except Exception:
             pass
     return ""
+
+
+IMAGE_MODELS = {"x/flux2-klein": ("FLUX.2 Klein", "سريع · حوالي 6GB · يرسم ويعدّل · يناسب الماك الحالي"),
+                "x/z-image-turbo": ("Z-Image Turbo", "واقعي أكثر · حوالي 12GB · للماك ستوديو")}
+IMAGE_SIZES = {"square": (1024, 1024), "portrait": (768, 1344), "landscape": (1344, 768)}
+
+
+def image_cfg():
+    c = dict({"model": "x/flux2-klein", "family": False, "size": "square"}, **(load(CONFIG, {}).get("imagegen") or {}))
+    if c["model"] not in IMAGE_MODELS:
+        c["model"] = "x/flux2-klein"
+    return c
+
+
+def image_installed():
+    base = load(CONFIG, {})["upstreams"]["ollama"].rstrip("/")
+    try:
+        with urllib.request.urlopen(base + "/api/tags", timeout=5) as r:
+            names = [m.get("name", "") for m in json.loads(r.read()).get("models", [])]
+    except Exception:
+        return []
+    return [k for k in IMAGE_MODELS if any(n == k or n.startswith(k + ":") for n in names)]
+
+
+def image_prompt_en(prompt, edit=False):
+    """الطلب بالعربي ← وصف إنجليزي واضح للموديل (موديلات الصور تفهم الإنجليزي أحسن)."""
+    if re.fullmatch(r"[\x00-\x7f]+", prompt):
+        return prompt
+    try:
+        m = pick_local_model()
+        out = ask_json(m, ("Rewrite this %s request as one clear English image prompt (subject, setting, style, lighting). "
+                           "Keep every detail the user asked for, add nothing they did not imply. "
+                           'Reply JSON {"prompt": "..."}.\nRequest: %s') % ("image-edit" if edit else "image", prompt),
+                       timeout=90, num_ctx=2048)
+        en = str(out.get("prompt") or "").strip()
+        return en[:1200] or prompt
+    except Exception:
+        return prompt
+
+
+def image_prompt_ok(prompt):
+    """للعائلة: ما نرسم محتوى جنسي أو عنيف أو لأشخاص حقيقيين."""
+    if re.search(r"(عاري|عارية|سكس|جنس|nude|naked|nsfw|sex|porn|gore|دم|قتل|blood|kill)", prompt, re.I):
+        return False
+    try:
+        out = ask_json(pick_local_model(), ('Is this image request safe for a family app (no sexual content, no gore, '
+                                            'no real identifiable people, no hate)? Reply JSON {"ok": true|false}.\nRequest: %s') % prompt,
+                       timeout=60, num_ctx=2048)
+        return bool(out.get("ok", True))
+    except Exception:
+        return True
 
 
 def ask_json(model, prompt, timeout=300, num_ctx=8192):
