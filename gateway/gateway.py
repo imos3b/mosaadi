@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.45.1"
+VERSION = "1.45.2"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -921,11 +921,11 @@ class Gateway(BaseHTTPRequestHandler):
             return self.error(400, "الصيغة لازم تكون docx أو xlsx أو pptx.")
         md = str(req.get("markdown") or "")[:400000]
         title = str(req.get("title") or "").strip()[:120] or "مساعدي"
-        if not md.strip():
+        if not md.strip() and not req.get("images"):
             return self.error(400, "ما فيه محتوى أصدّره.")
         make, mime, label = EXPORT_FMT[fmt]
         try:
-            data, meta = make(title, md)
+            data, meta = make(title, md, _images(req.get("images")))
         except Exception as e:
             sys.stderr.write("export %s: %s\n" % (fmt, e))
             return self.error(500, "ما قدرت أسوي الملف: %s" % e)
@@ -9230,8 +9230,20 @@ def md_blocks(md):
                     out.append(("chart", json.loads(body)))
                 except ValueError:
                     pass
+            elif lang in ("svg", "xml", "html") and "<svg" in body:
+                out.append(("svg", body[body.find("<svg"):body.rfind("</svg>") + 6]))
             elif lang not in ("draft", "spend", "dine"):
                 out.append(("code", body))
+        elif t.startswith("<svg"):
+            # SVG مكتوب بدون ``` : نجمعه لين </svg> ونحوّله صورة
+            flush()
+            svg = []
+            while i < len(lines):
+                svg.append(lines[i])
+                if "</svg>" in lines[i]:
+                    break
+                i += 1
+            out.append(("svg", "\n".join(svg)))
         elif t.startswith("|") and i + 1 < len(lines) and sep(lines[i + 1]):
             flush()
             head = cells(t)
@@ -9262,6 +9274,9 @@ def md_blocks(md):
             para.append(ln)
         i += 1
     flush()
+    # كلام عن الملف نفسه («الملف تحت»، «رتبت لك…») ما مكانه داخل الملف
+    chatter = re.compile(r"(الملف (تحت|جاهز|بيطلع|راح يطلع|بينحفظ)|رتّ?بت لك|بما إنك تبي|تفضل[^\n]{0,20}(الملف|العرض))")
+    out = [b for b in out if not (b[0] == "p" and len(b[1]) < 160 and chatter.search(b[1]))]
     return out
 
 
@@ -9341,8 +9356,14 @@ def _chart_svg(spec, w=1200, h=720):
 
 
 def chart_png(spec):
-    """SVG → PNG بـ qlmanage (موجود في كل ماك). لو ما زبط نرجع None ونحط جدول بداله."""
-    svg = _chart_svg(spec)
+    """رسم بياني → PNG. لو ما زبط نرجع None ونحط جدول بداله."""
+    return svg_png(_chart_svg(spec))
+
+
+def svg_png(svg):
+    """SVG → PNG بـ qlmanage (موجود في كل ماك)."""
+    if svg and 'xmlns="http://www.w3.org/2000/svg"' not in svg:
+        svg = svg.replace("<svg", '<svg xmlns="http://www.w3.org/2000/svg"', 1)
     if not svg or not shutil.which("qlmanage"):
         return None
     import tempfile
@@ -9362,11 +9383,40 @@ def chart_png(spec):
 
 
 def _png_size(b):
+    """أبعاد صورة PNG أو JPEG."""
     import struct
     try:
+        if b[:2] == b"\xff\xd8":
+            i = 2
+            while i < len(b):
+                if b[i] != 0xFF:
+                    i += 1
+                    continue
+                m = b[i + 1]
+                if m in (0xC0, 0xC1, 0xC2):
+                    h, w = struct.unpack(">HH", b[i + 5:i + 9])
+                    return (w, h)
+                i += 2 + struct.unpack(">H", b[i + 2:i + 4])[0]
         return struct.unpack(">II", b[16:24])
     except Exception:
         return (1200, 720)
+
+
+def _ext(b):
+    return "jpeg" if b[:2] == b"\xff\xd8" else "png"
+
+
+def _images(lst):
+    """صور المحادثة (base64) اللي يرسلها التطبيق: بحد ٣ صور و ٨ ميقا."""
+    out = []
+    for x in (lst or [])[:3]:
+        try:
+            b = base64.b64decode(str(x))
+        except Exception:
+            continue
+        if 100 < len(b) < 8 * 1024 * 1024 and (b[:8] == b"\x89PNG\r\n\x1a\n" or b[:2] == b"\xff\xd8"):
+            out.append(b)
+    return out
 
 
 def _chart_table(spec):
@@ -9388,7 +9438,7 @@ def _zip(files):
 
 
 # ── Word ──
-def make_docx(title, md):
+def make_docx(title, md, images=()):
     blocks = md_blocks(md)
     media = []
 
@@ -9441,6 +9491,8 @@ def make_docx(title, md):
 
     body = [para(title, "Title"),
             para(datetime.date.today().strftime("%Y-%m-%d"), color="888888")]
+    for im in images:
+        body.append(image(im))
     for b in blocks:
         if b[0] == "h":
             body.append(para(b[2], "Heading%d" % b[1]))
@@ -9459,6 +9511,10 @@ def make_docx(title, md):
                 if b[1].get("title"):
                     body.append(para(str(b[1]["title"]), bold=True))
                 body.append(table(*_chart_table(b[1])))
+        elif b[0] == "svg":
+            png = svg_png(b[1])
+            if png:
+                body.append(image(png))
         elif b[0] == "code":
             for ln in b[1].split("\n"):
                 body.append('<w:p><w:r><w:rPr><w:rFonts w:ascii="Menlo" w:hAnsi="Menlo"/><w:sz w:val="18"/></w:rPr>'
@@ -9490,11 +9546,12 @@ def make_docx(title, md):
             '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
             '<Relationship Id="rSt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
             + "".join('<Relationship Id="img%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
-                      'Target="media/chart%d.png"/>' % (k, k) for k in range(1, len(media) + 1)) + '</Relationships>')
+                      'Target="media/chart%d.%s"/>' % (k, k, _ext(m)) for k, m in enumerate(media, 1)) + '</Relationships>')
     ct = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
           '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
           '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
           '<Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/>'
+          '<Default Extension="jpeg" ContentType="image/jpeg"/>'
           '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
           '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
           '</Types>')
@@ -9504,7 +9561,7 @@ def make_docx(title, md):
             '</Relationships>')
     files = [("[Content_Types].xml", ct), ("_rels/.rels", root), ("word/document.xml", doc),
              ("word/styles.xml", styles), ("word/_rels/document.xml.rels", rels)]
-    files += [("word/media/chart%d.png" % (k + 1), m) for k, m in enumerate(media)]
+    files += [("word/media/chart%d.%s" % (k + 1, _ext(m)), m) for k, m in enumerate(media)]
     return _zip(files), "%d صورة" % len(media) if media else ""
 
 
@@ -9518,7 +9575,7 @@ def _col(i):
     return s
 
 
-def make_xlsx(title, md):
+def make_xlsx(title, md, images=()):
     blocks = md_blocks(md)
     sheets = []   # (اسم, صفوف, رسم؟)
     k = 0
@@ -9700,8 +9757,12 @@ def _ppic(i, x, y, w, h, rid):
             % (i, i, rid, x, y, w, h))
 
 
-def make_pptx(title, md):
+def make_pptx(title, md, images=()):
     blocks = md_blocks(md)
+    # الكلام قبل أول عنوان (مقدمة الرد) ما يحتاج شريحة لو فيه عناوين
+    if any(b[0] == "h" for b in blocks):
+        first = next(k for k, b in enumerate(blocks) if b[0] == "h")
+        blocks = [b for k, b in enumerate(blocks) if k >= first or b[0] not in ("p", "li")]
     accent = "C4512B"
     # نقسم المحتوى لشرايح: كل عنوان يبدأ شريحة
     groups, cur = [], None
@@ -9720,10 +9781,19 @@ def make_pptx(title, md):
     slides.append((_psp(2, M, 2300000, _SW - 2 * M, 1300000, _ptxt(title, 4400, True, "FFFFFF")) +
                    _psp(3, M, 3600000, _SW - 2 * M, 600000, _ptxt(datetime.date.today().strftime("%Y-%m-%d"), 1800, False, "FBE3DA")),
                    [], accent))
+    # صور المحادثة (اللي رسمها مساعدي): كل صورة شريحة
+    for im in images:
+        media.append(im)
+        rid = "rI%d" % len(media)
+        pw, ph = _png_size(im)
+        hh = _SH - 2 * 400000
+        ww = min(int(hh * pw / max(ph, 1)), _SW - 2 * M)
+        hh = int(ww * ph / max(pw, 1))
+        slides.append((_ppic(2, (_SW - ww) // 2, (_SH - hh) // 2, ww, hh, rid), [(rid, len(media))], "111111"))
     for g in groups:
-        text_items = [b for b in g["items"] if b[0] in ("p", "li", "code")]
+        text_items = [b for b in g["items"] if b[0] in ("p", "li")]   # الكود ما يصير شريحة
         tables = [b for b in g["items"] if b[0] == "table"]
-        charts = [b for b in g["items"] if b[0] == "chart"]
+        charts = [b for b in g["items"] if b[0] in ("chart", "svg")]
         lines = []
         for b in text_items:
             if b[0] == "li":
@@ -9745,7 +9815,9 @@ def make_pptx(title, md):
                     idn += 1
                     y += 420000 * (min(len(t[2]), 12) + 1) + 200000
                 for c in charts:
-                    png = chart_png(c[1])
+                    png = chart_png(c[1]) if c[0] == "chart" else svg_png(c[1])
+                    if png is None and c[0] == "svg":
+                        continue
                     if png:
                         media.append(png)
                         rid = "rI%d" % len(media)
@@ -9772,12 +9844,12 @@ def make_pptx(title, md):
         files.append(("ppt/slides/_rels/slide%d.xml.rels" % si,
                       '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
                       '<Relationship Id="rL" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
-                      + "".join('<Relationship Id="%s" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/img%d.png"/>' % r
-                                for r in rels) + '</Relationships>'))
+                      + "".join('<Relationship Id="%s" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/img%d.%s"/>'
+                                % (r[0], r[1], _ext(media[r[1] - 1])) for r in rels) + '</Relationships>'))
         sld_ids.append('<p:sldId id="%d" r:id="rS%d"/>' % (255 + si, si))
         pres_rels.append('<Relationship Id="rS%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide%d.xml"/>' % (si, si))
         ct.append('<Override PartName="/ppt/slides/slide%d.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>' % si)
-    files += [("ppt/media/img%d.png" % (k + 1), m) for k, m in enumerate(media)]
+    files += [("ppt/media/img%d.%s" % (k + 1, _ext(m)), m) for k, m in enumerate(media)]
     empty_tree = ('<p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
                   '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr></p:spTree>')
     clr = ''.join('<a:%s><a:srgbClr val="%s"/></a:%s>' % (k, v, k) for k, v in
@@ -9798,6 +9870,7 @@ def make_pptx(title, md):
          '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
          '<Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/>'
+         '<Default Extension="jpeg" ContentType="image/jpeg"/>'
          '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>'
          '<Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>'
          '<Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>'
