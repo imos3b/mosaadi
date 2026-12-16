@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.42.0"
+VERSION = "1.42.1"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -1580,31 +1580,47 @@ class Gateway(BaseHTTPRequestHandler):
                     raise RuntimeError("الرسم يحتاج mflux على الماك. ثبّته بالطرفية: uv tool install mflux "
                                        "(الخطوات في MAC-STUDIO.md)")
                 en_ = image_prompt_en(prompt)
-                cmd = [bin_, "--model", "flux2-klein-4b", "--model-path", MFLUX_REPO, "--prompt", en_,
-                       "--steps", "4", "--width", str(w), "--height", str(h), "--output", tmp]
-                if isinstance(req.get("seed"), int):
-                    cmd += ["--seed", str(req["seed"])]
-                p_ = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                      env=dict(os.environ, PATH=os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin"))
-                tail, buf = [], b""
-                while True:
-                    ch = p_.stderr.read(256)
-                    if not ch:
+                # نسخ mflux تختلف: نجرب الموديل المضغوط من Hugging Face، وإلا النسخة الرسمية مع ضغط 4-bit.
+                # اللي يشتغل ننحفظه عشان المرة الجاية نبدأ فيه
+                variants = [["--model", MFLUX_REPO], ["--model", "flux2-klein-4b", "--quantize", "4"]]
+                ok_i = int(load(CONFIG, {}).get("imagegen", {}).get("mflux_variant", 0) or 0)
+                order = [ok_i] + [i for i in range(len(variants)) if i != ok_i]
+                last_err = ""
+                for vi in order:
+                    cmd = [bin_] + variants[vi] + ["--low-ram", "--prompt", en_, "--steps", "4",
+                                                   "--width", str(w), "--height", str(h), "--output", tmp]
+                    if isinstance(req.get("seed"), int):
+                        cmd += ["--seed", str(req["seed"])]
+                    p_ = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                          env=dict(os.environ, PATH=os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin"))
+                    tail, buf = [], b""
+                    while True:
+                        ch = p_.stderr.read(256)
+                        if not ch:
+                            break
+                        buf += ch
+                        parts = re.split(rb"[\r\n]", buf)
+                        buf = parts.pop()
+                        for part in parts:
+                            line = part.decode("utf-8", "replace").strip()
+                            if not line:
+                                continue
+                            tail = (tail + [line])[-6:]
+                            m_ = re.search(r"(\d+)/(\d+)", line)
+                            if m_ and 0 < int(m_.group(2)) <= 200:
+                                q.put(("step", int(m_.group(1)), int(m_.group(2))))
+                    rc = p_.wait(timeout=1800)
+                    if rc == 0 and os.path.exists(tmp):
+                        if vi != ok_i:
+                            with LOCK:
+                                c = load(CONFIG, {})
+                                c.setdefault("imagegen", {})["mflux_variant"] = vi
+                                save(CONFIG, c)
                         break
-                    buf += ch
-                    parts = re.split(rb"[\r\n]", buf)
-                    buf = parts.pop()
-                    for part in parts:
-                        line = part.decode("utf-8", "replace").strip()
-                        if not line:
-                            continue
-                        tail = (tail + [line])[-6:]
-                        m_ = re.search(r"(\d+)/(\d+)", line)
-                        if m_ and 0 < int(m_.group(2)) <= 200:
-                            q.put(("step", int(m_.group(1)), int(m_.group(2))))
-                rc = p_.wait(timeout=1800)
-                if rc != 0 or not os.path.exists(tmp):
-                    raise RuntimeError("mflux وقف (%s): %s" % (rc, " | ".join(tail[-2:])[:200]))
+                    last_err = "mflux وقف (%s): %s" % (rc, " | ".join(tail[-2:])[:200])
+                    sys.stderr.write("image: %s\n" % last_err)
+                else:
+                    raise RuntimeError(last_err or "mflux ما رسم")
                 with open(tmp, "rb") as f:
                     q.put(("img", base64.b64encode(f.read()).decode()))
             except Exception as e:
