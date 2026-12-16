@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.42.1"
+VERSION = "1.43.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -450,8 +450,8 @@ class Gateway(BaseHTTPRequestHandler):
                 return self.spend_api(u, method)
             if path == "/gateway/image/settings":
                 return self.image_settings_api(u, method)
-            if path == "/gateway/image" and method == "POST":
-                return self.image_api(u)
+            if path == "/gateway/image" and method == "POST" or path.startswith("/gateway/image/job/"):
+                return self.image_api(u, method, path)
             if path == "/gateway/travel":
                 return self.travel_api(u, method)
             if path == "/gateway/dine":
@@ -1529,7 +1529,15 @@ class Gateway(BaseHTTPRequestHandler):
                                     models=[{"id": k, "name": v[0], "note": v[1], "installed": k in installed}
                                             for k, v in IMAGE_MODELS.items()]))
 
-    def image_api(self, u):
+    def image_api(self, u, method, path):
+        """الرسم شغلة على الماك: الجوال ياخذ رقمها ويسأل عنها كل ثانيتين.
+        لو طلعت من التطبيق أو انقطع النت، الرسم يكمّل والصورة تنتظرك."""
+        if method == "GET":
+            jid = path.rsplit("/", 1)[-1]
+            job = IMG_JOBS.get(jid)
+            if not job or job["user"] != u["id"]:
+                return self.error(404, "الرسمة مو موجودة (يمكن البوابة أعادت التشغيل).")
+            return self.reply(200, {k: v for k, v in job.items() if k != "user"})
         cfg = image_cfg()
         if u["role"] != "owner" and not cfg.get("family"):
             return self.error(403, "الرسم لصاحب البوابة بس. يقدر يفتحه للعائلة من الإعدادات.")
@@ -1537,137 +1545,87 @@ class Gateway(BaseHTTPRequestHandler):
         prompt = str(req.get("prompt") or "").strip()[:1500]
         if not prompt:
             return self.error(400, "وش تبي أرسم؟")
-        src = req.get("image")   # base64: تعديل صورة
-        model = cfg["model"]
-        if not mflux_bin():
+        if req.get("image"):
+            return self.error(400, "تعديل الصور للحين مو متوفر. اكتب وصف كامل للصورة اللي تبيها وأرسمها من جديد.")
+        bin_ = mflux_bin()
+        if not bin_:
             return self.error(409, "الرسم يحتاج mflux على الماك. ثبّته بالطرفية: uv tool install mflux (الخطوات في MAC-STUDIO.md)")
-        # للعائلة: فحص الطلب قبل ما يرسم
         if u["role"] != "owner" and not image_prompt_ok(prompt):
             return self.error(400, "ما أقدر أرسم هالطلب.")
         w, h = IMAGE_SIZES.get(req.get("size") or cfg["size"], IMAGE_SIZES["square"])
-        body = {"model": model, "prompt": prompt, "stream": True, "keep_alive": "5m",
-                "width": w, "height": h, "options": {}}
-        if isinstance(req.get("seed"), int):
-            body["options"]["seed"] = req["seed"]
-        if src:
-            body["images"] = [str(src)[:30_000_000]]
-        base = load(CONFIG, {})["upstreams"]["ollama"].rstrip("/")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/x-ndjson")
-        self.send_header("Transfer-Encoding", "chunked")
-        self.end_headers()
+        jid = secrets.token_hex(8)
+        job = {"user": u["id"], "id": jid, "status": "يرسم", "step": 0, "total": 0, "done": False,
+               "image": None, "error": None, "model": IMAGE_MODELS[cfg["model"]][0], "w": w, "h": h,
+               "secs": 0, "started": time.time()}
+        IMG_JOBS[jid] = job
+        for k, j in list(IMG_JOBS.items()):   # نخلّي الردود ساعة بس
+            if time.time() - j["started"] > 3600:
+                IMG_JOBS.pop(k, None)
+        uid = u["id"]
 
-        def out(obj):
-            line = (json.dumps(obj, ensure_ascii=False) + "\n").encode()
-            self.wfile.write(b"%x\r\n%s\r\n" % (len(line), line))
-            self.wfile.flush()
-
-        t0 = time.time()
-        img = None
-        # Ollama يشتغل بخيط لحاله، وإحنا نرسل للجوال سطر كل ١٠ ثواني عشان الاتصال ما ينقطع
-        # (تحميل موديل الصور أول مرة ممكن ياخذ دقايق بدون ولا كلمة)
-        import queue as _q
-        q = _q.Queue()
-
-        def run():
-            # Ollama شال الرسم (من 0.32.6)، فنرسم بـ mflux (MLX على الماك) بنفس الموديل FLUX.2 Klein
-            tmp = os.path.join(tempfile.gettempdir(), "mosaadi-img-%s.png" % secrets.token_hex(6))
+        def worker():
+            tmp = os.path.join(tempfile.gettempdir(), "mosaadi-img-%s.png" % jid)
             try:
-                if src:
-                    raise RuntimeError("تعديل الصور للحين مو متوفر. اكتب وصف كامل للصورة اللي تبيها وأرسمها من جديد.")
-                bin_ = mflux_bin()
-                if not bin_:
-                    raise RuntimeError("الرسم يحتاج mflux على الماك. ثبّته بالطرفية: uv tool install mflux "
-                                       "(الخطوات في MAC-STUDIO.md)")
-                en_ = image_prompt_en(prompt)
-                # نسخ mflux تختلف: نجرب الموديل المضغوط من Hugging Face، وإلا النسخة الرسمية مع ضغط 4-bit.
-                # اللي يشتغل ننحفظه عشان المرة الجاية نبدأ فيه
-                variants = [["--model", MFLUX_REPO], ["--model", "flux2-klein-4b", "--quantize", "4"]]
-                ok_i = int(load(CONFIG, {}).get("imagegen", {}).get("mflux_variant", 0) or 0)
-                order = [ok_i] + [i for i in range(len(variants)) if i != ok_i]
-                last_err = ""
-                for vi in order:
-                    cmd = [bin_] + variants[vi] + ["--low-ram", "--prompt", en_, "--steps", "4",
-                                                   "--width", str(w), "--height", str(h), "--output", tmp]
-                    if isinstance(req.get("seed"), int):
-                        cmd += ["--seed", str(req["seed"])]
-                    p_ = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                          env=dict(os.environ, PATH=os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin"))
-                    tail, buf = [], b""
-                    while True:
-                        ch = p_.stderr.read(256)
-                        if not ch:
+                with IMG_LOCK:   # صورة وحدة بنفس الوقت (الذاكرة)
+                    en_ = image_prompt_en(prompt)
+                    # نسخ mflux تختلف: نجرب الموديل المضغوط من Hugging Face، وإلا النسخة الرسمية مع ضغط 4-bit.
+                    # اللي يشتغل ننحفظه عشان المرة الجاية نبدأ فيه
+                    variants = [["--model", MFLUX_REPO], ["--model", "flux2-klein-4b", "--quantize", "4"]]
+                    ok_i = int(load(CONFIG, {}).get("imagegen", {}).get("mflux_variant", 0) or 0)
+                    order = [ok_i] + [i for i in range(len(variants)) if i != ok_i]
+                    last_err = ""
+                    for vi in order:
+                        cmd = [bin_] + variants[vi] + ["--low-ram", "--prompt", en_, "--steps", "4",
+                                                       "--width", str(w), "--height", str(h), "--output", tmp]
+                        if isinstance(req.get("seed"), int):
+                            cmd += ["--seed", str(req["seed"])]
+                        p_ = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                              env=dict(os.environ, PATH=os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin"))
+                        tail, buf = [], b""
+                        while True:
+                            ch = p_.stderr.read(256)
+                            if not ch:
+                                break
+                            buf += ch
+                            parts = re.split(rb"[\r\n]", buf)
+                            buf = parts.pop()
+                            for part in parts:
+                                line = part.decode("utf-8", "replace").strip()
+                                if not line:
+                                    continue
+                                tail = (tail + [line])[-6:]
+                                m_ = re.search(r"(\d+)/(\d+)", line)
+                                if m_ and 0 < int(m_.group(2)) <= 200:
+                                    job.update(step=int(m_.group(1)), total=int(m_.group(2)))
+                        rc = p_.wait(timeout=1800)
+                        if rc == 0 and os.path.exists(tmp):
+                            if vi != ok_i:
+                                with LOCK:
+                                    c = load(CONFIG, {})
+                                    c.setdefault("imagegen", {})["mflux_variant"] = vi
+                                    save(CONFIG, c)
                             break
-                        buf += ch
-                        parts = re.split(rb"[\r\n]", buf)
-                        buf = parts.pop()
-                        for part in parts:
-                            line = part.decode("utf-8", "replace").strip()
-                            if not line:
-                                continue
-                            tail = (tail + [line])[-6:]
-                            m_ = re.search(r"(\d+)/(\d+)", line)
-                            if m_ and 0 < int(m_.group(2)) <= 200:
-                                q.put(("step", int(m_.group(1)), int(m_.group(2))))
-                    rc = p_.wait(timeout=1800)
-                    if rc == 0 and os.path.exists(tmp):
-                        if vi != ok_i:
-                            with LOCK:
-                                c = load(CONFIG, {})
-                                c.setdefault("imagegen", {})["mflux_variant"] = vi
-                                save(CONFIG, c)
-                        break
-                    last_err = "mflux وقف (%s): %s" % (rc, " | ".join(tail[-2:])[:200])
-                    sys.stderr.write("image: %s\n" % last_err)
-                else:
-                    raise RuntimeError(last_err or "mflux ما رسم")
-                with open(tmp, "rb") as f:
-                    q.put(("img", base64.b64encode(f.read()).decode()))
+                        last_err = "mflux وقف (%s): %s" % (rc, " | ".join(tail[-2:])[:200])
+                        sys.stderr.write("image: %s\n" % last_err)
+                    else:
+                        raise RuntimeError(last_err or "mflux ما رسم")
+                    with open(tmp, "rb") as f:
+                        job["image"] = base64.b64encode(f.read()).decode()
             except Exception as e:
-                q.put(("err", str(e)))
+                job["error"] = "ما قدرت أرسم: %s" % str(e)[:200]
+                sys.stderr.write("image: %s\n" % e)
             finally:
+                job["secs"] = round(time.time() - job["started"], 1)
+                job["done"] = True
                 try:
                     os.remove(tmp)
                 except OSError:
                     pass
+                if job["image"]:
+                    send_push(uid, "الصورة جاهزة", prompt[:80], {"open": "chat"})
 
-        threading.Thread(target=run, daemon=True).start()
-        try:
-            out({"status": "يرسم"})
-            err = None
-            while True:
-                try:
-                    ev = q.get(timeout=10)
-                except _q.Empty:
-                    out({"ping": int(time.time() - t0)})
-                    continue
-                if ev[0] == "step":
-                    out({"step": ev[1], "total": ev[2]})
-                elif ev[0] == "img":
-                    img = ev[1]
-                    break
-                else:
-                    err = ev[1]
-                    break
-            if err:
-                raise RuntimeError(err)
-            if not img:
-                raise RuntimeError("الموديل ما رجّع صورة")
-            out({"done": True, "image": img, "model": IMAGE_MODELS[model][0], "w": w, "h": h,
-                 "secs": round(time.time() - t0, 1)})
-        except OSError:
-            return   # الجوال راح
-        except Exception as e:
-            sys.stderr.write("image: %s\n" % e)
-            try:
-                out({"done": True, "error": "ما قدرت أرسم: %s" % str(e)[:160]})
-            except OSError:
-                return
-        try:
-            self.wfile.write(b"0\r\n\r\n")
-            self.wfile.flush()
-        except OSError:
-            pass
+        threading.Thread(target=worker, daemon=True).start()
+        return self.reply(200, {"id": jid})
 
     # ── الرد يشتغل على الماك حتى لو الجوال انقطع (يطلع من التطبيق، تتغيّر الشبكة…) ──
     def chat_job(self, u, upstream, data):
@@ -3246,6 +3204,8 @@ def mflux_bin():
         if c and os.path.exists(c) and os.access(c, os.X_OK):
             return c
     return ""
+IMG_JOBS = {}
+IMG_LOCK = threading.Lock()
 IMAGE_SIZES = {"square": (1024, 1024), "portrait": (768, 1344), "landscape": (1344, 768)}
 
 
