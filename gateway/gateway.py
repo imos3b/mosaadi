@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.44.0"
+VERSION = "1.45.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -452,6 +452,8 @@ class Gateway(BaseHTTPRequestHandler):
                 return self.image_settings_api(u, method)
             if path == "/gateway/image" and method == "POST" or path.startswith("/gateway/image/job/"):
                 return self.image_api(u, method, path)
+            if path == "/gateway/export" and method == "POST":
+                return self.export_api(u)
             if path.startswith("/gateway/calendar"):
                 return self.calendar_api(u, method, path)
             if path == "/gateway/travel":
@@ -911,6 +913,25 @@ class Gateway(BaseHTTPRequestHandler):
         if "NO" not in out:
             return self.reply(200, {"exists": None, "error": "ما قدرت أوصل للسيرفر."})
         return self.reply(200, {"exists": False, "suggest": backup_path_suggest(sv, path)})
+
+    def export_api(self, u):
+        req = json.loads(self.body() or b"{}")
+        fmt = str(req.get("format", "")).lower()
+        if fmt not in EXPORT_FMT:
+            return self.error(400, "الصيغة لازم تكون docx أو xlsx أو pptx.")
+        md = str(req.get("markdown") or "")[:400000]
+        title = str(req.get("title") or "").strip()[:120] or "مساعدي"
+        if not md.strip():
+            return self.error(400, "ما فيه محتوى أصدّره.")
+        make, mime, label = EXPORT_FMT[fmt]
+        try:
+            data, meta = make(title, md)
+        except Exception as e:
+            sys.stderr.write("export %s: %s\n" % (fmt, e))
+            return self.error(500, "ما قدرت أسوي الملف: %s" % e)
+        return self.reply(200, {"name": export_name(title, fmt), "mime": mime, "size": len(data),
+                                "meta": " · ".join(x for x in (label, meta) if x),
+                                "data": base64.b64encode(data).decode()})
 
     def calendar_api(self, u, method, path):
         if u["role"] != "owner":
@@ -9166,6 +9187,658 @@ def services(u=None):
     if u is not None:
         names = [n for n in names if n in SERVICE_PERM and has(u, SERVICE_PERM[n])]
     return sorted(set(names))
+
+
+# ── تصدير الردود كملفات: Word وExcel وPowerPoint (على الماك، بدون مكتبات) ──
+# PDF ينسوى في الجوال نفسه. الرسوم البيانية: صورة في Word وPowerPoint (عن طريق qlmanage)، ورسم أصلي في Excel.
+from xml.sax.saxutils import escape as _xe
+
+_AR = re.compile(r"[؀-ۿ]")
+
+
+def md_blocks(md):
+    """Markdown → قطع: h / p / li / table / chart / code / rule."""
+    out, para = [], []
+
+    def flush():
+        t = "\n".join(para).strip()
+        if t:
+            out.append(("p", t))
+        para.clear()
+
+    lines = (md or "").replace("\r", "").split("\n")
+    i = 0
+    cells = lambda l: [c.strip() for c in l.strip().strip("|").split("|")]
+    sep = lambda l: "-" in l and all(ch in "|-: " for ch in l.strip())
+    while i < len(lines):
+        ln = lines[i]
+        t = ln.strip()
+        if t.startswith("```"):
+            flush()
+            lang = t[3:].strip().lower()
+            code = []
+            i += 1
+            while i < len(lines) and not lines[i].strip().startswith("```"):
+                code.append(lines[i])
+                i += 1
+            body = "\n".join(code)
+            if lang == "chart":
+                try:
+                    out.append(("chart", json.loads(body)))
+                except ValueError:
+                    pass
+            elif lang not in ("draft", "spend", "dine"):
+                out.append(("code", body))
+        elif t.startswith("|") and i + 1 < len(lines) and sep(lines[i + 1]):
+            flush()
+            head = cells(t)
+            rows = []
+            i += 2
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                rows.append(cells(lines[i]))
+                i += 1
+            out.append(("table", head, rows))
+            continue
+        elif t.startswith("#"):
+            flush()
+            lvl = len(t) - len(t.lstrip("#"))
+            out.append(("h", min(lvl, 3), t[lvl:].strip()))
+        elif re.match(r"^([-*•])\s+", t):
+            flush()
+            out.append(("li", re.sub(r"^([-*•])\s+", "", t), ""))
+        elif re.match(r"^\d+[.)]\s+", t):
+            flush()
+            m = re.match(r"^(\d+)[.)]\s+(.*)", t)
+            out.append(("li", m.group(2), m.group(1)))
+        elif t in ("---", "***"):
+            flush()
+            out.append(("rule",))
+        elif not t:
+            flush()
+        else:
+            para.append(ln)
+        i += 1
+    flush()
+    return out
+
+
+def _runs(text):
+    """«**عريض**» → [(نص, عريض؟)] وبدون رموز Markdown."""
+    text = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"\1", text)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    text = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"\1", text)
+    parts = re.split(r"(\*\*[^*]+\*\*)", text)
+    return [(p[2:-2], True) if p.startswith("**") and p.endswith("**") else (p, False) for p in parts if p]
+
+
+def _plain(text):
+    return "".join(t for t, _ in _runs(text))
+
+
+def _xnum(s):
+    t = re.sub(r"[,\s٬]|ر\.?س|SAR|SR|ريال|%|٪", "", str(s), flags=re.I)
+    t = t.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩٫", "0123456789."))
+    try:
+        return float(t)
+    except ValueError:
+        return None
+
+
+def _chart_svg(spec, w=1200, h=720):
+    """رسم أعمدة/خط بسيط كـ SVG (يتحول لصورة بـ qlmanage)."""
+    labels = [str(x) for x in spec.get("labels") or []]
+    series = spec.get("series") or [{"name": "", "values": spec.get("values") or []}]
+    vals = [v for s in series for v in (s.get("values") or []) if isinstance(v, (int, float))]
+    if not labels or not vals:
+        return None
+    top = max(max(vals), 0) or 1
+    pad_l, pad_r, pad_t, pad_b = 90, 40, 90 if spec.get("title") else 40, 120
+    cw, ch = w - pad_l - pad_r, h - pad_t - pad_b
+    cols = ["#2b5fb8", "#d9822b", "#1f7a4d", "#b8323a", "#7a4fb8", "#2b9bb8"]
+    g = ['<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d" '
+         'font-family="Arial, Geeza Pro, sans-serif"><rect width="100%%" height="100%%" fill="#fff"/>' % (w, h, w, h)]
+    if spec.get("title"):
+        g.append('<text x="%d" y="52" text-anchor="middle" font-size="34" font-weight="bold" fill="#222">%s</text>'
+                 % (w // 2, _xe(str(spec["title"]))))
+    for k in range(5):
+        y = pad_t + ch - ch * k / 4
+        g.append('<line x1="%d" x2="%d" y1="%.1f" y2="%.1f" stroke="#e3e3e3"/>' % (pad_l, w - pad_r, y, y))
+        g.append('<text x="%d" y="%.1f" text-anchor="end" font-size="22" fill="#777">%s</text>'
+                 % (pad_l - 12, y + 7, "{:,.0f}".format(top * k / 4)))
+    n, ns = len(labels), len(series)
+    slot = cw / n
+    if spec.get("type") == "line":
+        for si, s in enumerate(series):
+            pts = ["%.1f,%.1f" % (pad_l + slot * (i + .5), pad_t + ch - ch * v / top)
+                   for i, v in enumerate((s.get("values") or [])[:n]) if isinstance(v, (int, float))]
+            g.append('<polyline points="%s" fill="none" stroke="%s" stroke-width="5"/>' % (" ".join(pts), cols[si % 6]))
+    else:
+        bw = slot * .7 / ns
+        for si, s in enumerate(series):
+            for i, v in enumerate((s.get("values") or [])[:n]):
+                if not isinstance(v, (int, float)):
+                    continue
+                bh = ch * max(v, 0) / top
+                x = pad_l + slot * i + slot * .15 + bw * si
+                g.append('<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="4" fill="%s"/>'
+                         % (x, pad_t + ch - bh, bw, bh, cols[si % 6]))
+                if ns == 1:
+                    g.append('<text x="%.1f" y="%.1f" text-anchor="middle" font-size="22" fill="#333">%s</text>'
+                             % (x + bw / 2, pad_t + ch - bh - 10, "{:,.0f}".format(v)))
+    for i, lab in enumerate(labels):
+        g.append('<text x="%.1f" y="%d" text-anchor="middle" font-size="22" fill="#444">%s</text>'
+                 % (pad_l + slot * (i + .5), pad_t + ch + 40, _xe(lab[:18])))
+    if ns > 1:
+        for si, s in enumerate(series):
+            x = pad_l + si * 220
+            g.append('<rect x="%d" y="%d" width="22" height="22" fill="%s"/><text x="%d" y="%d" font-size="22" fill="#444">%s</text>'
+                     % (x, h - 40, cols[si % 6], x + 30, h - 21, _xe(str(s.get("name", ""))[:16])))
+    g.append("</svg>")
+    return "".join(g)
+
+
+def chart_png(spec):
+    """SVG → PNG بـ qlmanage (موجود في كل ماك). لو ما زبط نرجع None ونحط جدول بداله."""
+    svg = _chart_svg(spec)
+    if not svg or not shutil.which("qlmanage"):
+        return None
+    import tempfile
+    d = tempfile.mkdtemp(prefix="mosaadi-chart-")
+    try:
+        p = os.path.join(d, "chart.svg")
+        open(p, "w", encoding="utf-8").write(svg)
+        subprocess.run(["qlmanage", "-t", "-s", "1200", "-o", d, p], capture_output=True, timeout=30)
+        out = p + ".png"
+        if os.path.exists(out) and os.path.getsize(out) > 500:
+            return open(out, "rb").read()
+    except Exception:
+        pass
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    return None
+
+
+def _png_size(b):
+    import struct
+    try:
+        return struct.unpack(">II", b[16:24])
+    except Exception:
+        return (1200, 720)
+
+
+def _chart_table(spec):
+    labels = [str(x) for x in spec.get("labels") or []]
+    series = spec.get("series") or [{"name": spec.get("unit") or "القيمة", "values": spec.get("values") or []}]
+    head = ["البند"] + [str(s.get("name") or "القيمة") for s in series]
+    rows = [[lab] + ["{:,.2f}".format(s["values"][i]).rstrip("0").rstrip(".") if i < len(s.get("values") or []) else ""
+                     for s in series] for i, lab in enumerate(labels)]
+    return head, rows
+
+
+def _zip(files):
+    import io, zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in files:
+            z.writestr(name, data)
+    return buf.getvalue()
+
+
+# ── Word ──
+def make_docx(title, md):
+    blocks = md_blocks(md)
+    media = []
+
+    def run(t, bold=False, size=None, color=None):
+        rtl = "<w:rtl/>" if _AR.search(t) else ""
+        rp = '<w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/>' + ("<w:b/><w:bCs/>" if bold else "") + \
+             (('<w:color w:val="%s"/>' % color) if color else "") + \
+             (('<w:sz w:val="%d"/><w:szCs w:val="%d"/>' % (size, size)) if size else "") + rtl
+        return '<w:r><w:rPr>%s</w:rPr><w:t xml:space="preserve">%s</w:t></w:r>' % (rp, _xe(t))
+
+    def para(text, style=None, bold=False, size=None, prefix="", color=None, ind=False):
+        pp = "<w:bidi/>" + (('<w:pStyle w:val="%s"/>' % style) if style else "") + \
+             ('<w:ind w:start="360"/>' if ind else "") + '<w:spacing w:after="120"/>'
+        rs = (run(prefix) if prefix else "") + "".join(run(t, bold or b, size, color) for t, b in _runs(text))
+        return '<w:p><w:pPr>%s</w:pPr>%s</w:p>' % (pp, rs)
+
+    def table(head, rows):
+        n = max([len(head)] + [len(r) for r in rows])
+        grid = "".join('<w:gridCol w:w="%d"/>' % (9000 // n) for _ in range(n))
+
+        def tc(t, hdr):
+            shade = '<w:shd w:val="clear" w:color="auto" w:fill="EEF1F7"/>' if hdr else ""
+            return '<w:tc><w:tcPr><w:tcW w:w="%d" w:type="dxa"/>%s</w:tcPr>%s</w:tc>' % (9000 // n, shade, para(t, bold=hdr))
+        trs = '<w:tr><w:trPr><w:tblHeader/></w:trPr>%s</w:tr>' % "".join(tc(head[c] if c < len(head) else "", True) for c in range(n))
+        for r in rows:
+            trs += "<w:tr>%s</w:tr>" % "".join(tc(r[c] if c < len(r) else "", False) for c in range(n))
+        return ('<w:tbl><w:tblPr><w:bidiVisual/><w:tblStyle w:val="TableGrid"/><w:tblW w:w="5000" w:type="pct"/>'
+                '<w:tblBorders>' + "".join('<w:%s w:val="single" w:sz="4" w:color="CCCCCC"/>' % e
+                                         for e in ("top", "start", "bottom", "end", "insideH", "insideV")) +
+                '</w:tblBorders><w:tblCellMar><w:top w:w="60" w:type="dxa"/><w:bottom w:w="60" w:type="dxa"/>'
+                '<w:start w:w="100" w:type="dxa"/><w:end w:w="100" w:type="dxa"/></w:tblCellMar></w:tblPr>'
+                '<w:tblGrid>%s</w:tblGrid>%s</w:tbl>' % (grid, trs)) + para("")
+
+    def image(png):
+        media.append(png)
+        k = len(media)
+        pw, ph = _png_size(png)
+        cx = 5900000
+        cy = int(cx * ph / max(pw, 1))
+        return ('<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">'
+                '<wp:extent cx="%d" cy="%d"/><wp:docPr id="%d" name="chart%d"/>'
+                '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+                '<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+                '<pic:nvPicPr><pic:cNvPr id="%d" name="chart%d.png"/><pic:cNvPicPr/></pic:nvPicPr>'
+                '<pic:blipFill><a:blip r:embed="img%d"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
+                '<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="%d" cy="%d"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>'
+                '</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>'
+                % (cx, cy, k, k, k, k, k, cx, cy))
+
+    body = [para(title, "Title"),
+            para(datetime.date.today().strftime("%Y-%m-%d"), color="888888")]
+    for b in blocks:
+        if b[0] == "h":
+            body.append(para(b[2], "Heading%d" % b[1]))
+        elif b[0] == "p":
+            for ln in b[1].split("\n"):
+                body.append(para(ln))
+        elif b[0] == "li":
+            body.append(para(b[1], prefix=(b[2] + ". ") if b[2] else "• ", ind=True))
+        elif b[0] == "table":
+            body.append(table(b[1], b[2]))
+        elif b[0] == "chart":
+            png = chart_png(b[1])
+            if png:
+                body.append(image(png))
+            else:
+                if b[1].get("title"):
+                    body.append(para(str(b[1]["title"]), bold=True))
+                body.append(table(*_chart_table(b[1])))
+        elif b[0] == "code":
+            for ln in b[1].split("\n"):
+                body.append('<w:p><w:r><w:rPr><w:rFonts w:ascii="Menlo" w:hAnsi="Menlo"/><w:sz w:val="18"/></w:rPr>'
+                            '<w:t xml:space="preserve">%s</w:t></w:r></w:p>' % _xe(ln))
+        elif b[0] == "rule":
+            body.append('<w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="6" w:color="DDDDDD"/></w:pBdr></w:pPr></w:p>')
+    doc = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+           '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+           'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+           'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">'
+           '<w:body>%s<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>'
+           '<w:pgMar w:top="1300" w:right="1300" w:bottom="1300" w:left="1300" w:header="600" w:footer="600" w:gutter="0"/>'
+           '<w:bidi/></w:sectPr></w:body></w:document>') % "".join(body)
+    hs = lambda i, sz, col: ('<w:style w:type="paragraph" w:styleId="Heading%d"><w:name w:val="heading %d"/><w:basedOn w:val="Normal"/>'
+                            '<w:next w:val="Normal"/><w:pPr><w:keepNext/><w:spacing w:before="240" w:after="120"/><w:outlineLvl w:val="%d"/></w:pPr>'
+                            '<w:rPr><w:b/><w:bCs/><w:color w:val="%s"/><w:sz w:val="%d"/><w:szCs w:val="%d"/></w:rPr></w:style>'
+                            % (i, i, i - 1, col, sz, sz))
+    styles = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+              '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+              '<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/>'
+              '<w:sz w:val="24"/><w:szCs w:val="24"/><w:lang w:val="en-US" w:bidi="ar-SA"/></w:rPr></w:rPrDefault>'
+              '<w:pPrDefault><w:pPr><w:bidi/><w:spacing w:after="120" w:line="300" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>'
+              '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>'
+              '<w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:basedOn w:val="Normal"/>'
+              '<w:rPr><w:b/><w:bCs/><w:color w:val="1F2A44"/><w:sz w:val="44"/><w:szCs w:val="44"/></w:rPr></w:style>'
+              + hs(1, 34, "2B5FB8") + hs(2, 30, "2B5FB8") + hs(3, 26, "333333") +
+              '<w:style w:type="table" w:styleId="TableGrid"><w:name w:val="Table Grid"/></w:style></w:styles>')
+    rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rSt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+            + "".join('<Relationship Id="img%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+                      'Target="media/chart%d.png"/>' % (k, k) for k in range(1, len(media) + 1)) + '</Relationships>')
+    ct = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+          '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+          '<Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/>'
+          '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+          '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
+          '</Types>')
+    root = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+            '</Relationships>')
+    files = [("[Content_Types].xml", ct), ("_rels/.rels", root), ("word/document.xml", doc),
+             ("word/styles.xml", styles), ("word/_rels/document.xml.rels", rels)]
+    files += [("word/media/chart%d.png" % (k + 1), m) for k, m in enumerate(media)]
+    return _zip(files), "%d صورة" % len(media) if media else ""
+
+
+# ── Excel ──
+def _col(i):
+    s = ""
+    i += 1
+    while i:
+        i, r = divmod(i - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def make_xlsx(title, md):
+    blocks = md_blocks(md)
+    sheets = []   # (اسم, صفوف, رسم؟)
+    k = 0
+    for b in blocks:
+        if b[0] == "table":
+            k += 1
+            sheets.append(("جدول %d" % k, [b[1]] + b[2], None))
+        elif b[0] == "chart":
+            head, rows = _chart_table(b[1])
+            head[0] = str(b[1].get("title") or "")[:30]
+            sheets.append(("رسم %d" % (len([s for s in sheets if s[2]]) + 1),
+                           [head] + [[r[0]] + [(_xnum(c) if _xnum(c) is not None else c) for c in r[1:]] for r in rows], b[1]))
+    if not sheets:
+        rows = [[title]]
+        for b in blocks:
+            if b[0] in ("h", "p", "li"):
+                for ln in (b[2] if b[0] == "h" else b[1]).split("\n"):
+                    rows.append([_plain(ln)])
+        sheets.append(("المحتوى", rows, None))
+    files, wb_sheets, wb_rels, ct_over = [], [], [], []
+    charts = 0
+    for si, (name, rows, chart) in enumerate(sheets, 1):
+        n = max(len(r) for r in rows) if rows else 1
+        widths = []
+        for c in range(n):
+            longest = max((len(str(r[c])) if c < len(r) else 0) for r in rows)
+            widths.append(max(10, min(50, longest * 1.3 + 2)))
+        cols = "".join('<col min="%d" max="%d" width="%.1f" customWidth="1"/>' % (c + 1, c + 1, w) for c, w in enumerate(widths))
+        xr = []
+        for ri, r in enumerate(rows, 1):
+            cs = []
+            for ci, v in enumerate(r):
+                ref = "%s%d" % (_col(ci), ri)
+                st = ' s="1"' if ri == 1 else ""
+                num = v if isinstance(v, (int, float)) else (None if ri == 1 else _xnum(v))
+                if num is not None and not (isinstance(v, str) and re.search(r"[A-Za-z؀-ۿ]{2,}", _plain(v))):
+                    cs.append('<c r="%s"%s><v>%s</v></c>' % (ref, st, repr(float(num)).rstrip("0").rstrip(".")))
+                elif str(v):
+                    cs.append('<c r="%s"%s t="inlineStr"><is><t xml:space="preserve">%s</t></is></c>' % (ref, st, _xe(_plain(str(v)))))
+            xr.append('<row r="%d">%s</row>' % (ri, "".join(cs)))
+        drawing = ""
+        if chart is not None and len(rows) > 1:
+            charts += 1
+            drawing = '<drawing r:id="rD"/>'
+            nlab = len(rows) - 1
+            sers = ""
+            esc_name = "'%s'" % name
+            for sj in range(1, n):
+                sers += ('<c:ser><c:idx val="%d"/><c:order val="%d"/><c:tx><c:strRef><c:f>%s!$%s$1</c:f></c:strRef></c:tx>'
+                         '<c:cat><c:strRef><c:f>%s!$A$2:$A$%d</c:f></c:strRef></c:cat>'
+                         '<c:val><c:numRef><c:f>%s!$%s$2:$%s$%d</c:f></c:numRef></c:val></c:ser>'
+                         % (sj - 1, sj - 1, esc_name, _col(sj), esc_name, nlab + 1, esc_name, _col(sj), _col(sj), nlab + 1))
+            kind = "lineChart" if chart.get("type") == "line" else "barChart"
+            extra = '<c:barDir val="col"/><c:grouping val="clustered"/>' if kind == "barChart" else '<c:grouping val="standard"/>'
+            cx = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                  '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" '
+                  'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+                  'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:chart>'
+                  + (('<c:title><c:tx><c:rich><a:bodyPr/><a:p><a:r><a:t>%s</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>'
+                      % _xe(str(chart.get("title")))) if chart.get("title") else "") +
+                  '<c:autoTitleDeleted val="%d"/><c:plotArea><c:layout/><c:%s>%s<c:varyColors val="0"/>%s'
+                  '<c:axId val="1"/><c:axId val="2"/></c:%s>'
+                  '<c:catAx><c:axId val="1"/><c:scaling><c:orientation val="maxMin"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="2"/></c:catAx>'
+                  '<c:valAx><c:axId val="2"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="r"/>'
+                  '<c:majorGridlines/><c:numFmt formatCode="#,##0" sourceLinked="0"/><c:crossAx val="1"/></c:valAx></c:plotArea>'
+                  '%s<c:plotVisOnly val="1"/></c:chart></c:chartSpace>'
+                  % (0 if chart.get("title") else 1, kind, extra, sers, kind,
+                     '<c:legend><c:legendPos val="b"/></c:legend>' if n > 2 else ""))
+            files.append(("xl/charts/chart%d.xml" % charts, cx))
+            files.append(("xl/drawings/drawing%d.xml" % charts,
+                          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                          '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" '
+                          'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                          '<xdr:twoCellAnchor><xdr:from><xdr:col>%d</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>'
+                          '<xdr:to><xdr:col>%d</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>20</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>'
+                          '<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="Chart"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>'
+                          '<xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+                          '<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" '
+                          'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rC"/>'
+                          '</a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>'
+                          % (n + 1, n + 9)))
+            files.append(("xl/drawings/_rels/drawing%d.xml.rels" % charts,
+                          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                          '<Relationship Id="rC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart%d.xml"/>'
+                          '</Relationships>' % charts))
+            files.append(("xl/worksheets/_rels/sheet%d.xml.rels" % si,
+                          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                          '<Relationship Id="rD" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing%d.xml"/>'
+                          '</Relationships>' % charts))
+            ct_over.append('<Override PartName="/xl/charts/chart%d.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>' % charts)
+            ct_over.append('<Override PartName="/xl/drawings/drawing%d.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>' % charts)
+        files.append(("xl/worksheets/sheet%d.xml" % si,
+                      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                      'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                      '<sheetViews><sheetView workbookViewId="0" rightToLeft="1"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+                      '<cols>%s</cols><sheetData>%s</sheetData>%s</worksheet>' % (cols, "".join(xr), drawing)))
+        safe = re.sub(r"[\[\]:*?/\\]", "", name)[:31] or "Sheet%d" % si
+        wb_sheets.append('<sheet name="%s" sheetId="%d" r:id="rS%d"/>' % (_xe(safe), si, si))
+        wb_rels.append('<Relationship Id="rS%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet%d.xml"/>' % (si, si))
+        ct_over.append('<Override PartName="/xl/worksheets/sheet%d.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' % si)
+    files += [
+        ("[Content_Types].xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+         '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+         '<Default Extension="xml" ContentType="application/xml"/>'
+         '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+         '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+         + "".join(ct_over) + '</Types>'),
+        ("_rels/.rels", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+         '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'),
+        ("xl/workbook.xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+         '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+         'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>%s</sheets></workbook>' % "".join(wb_sheets)),
+        ("xl/_rels/workbook.xml.rels", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">%s'
+         '<Relationship Id="rSt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+         '</Relationships>' % "".join(wb_rels)),
+        ("xl/styles.xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+         '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+         '<numFmts count="1"><numFmt numFmtId="164" formatCode="#,##0.##"/></numFmts>'
+         '<fonts count="2"><font><sz val="12"/><name val="Arial"/></font><font><b/><sz val="12"/><name val="Arial"/></font></fonts>'
+         '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>'
+         '<fill><patternFill patternType="solid"><fgColor rgb="FFEEF1F7"/><bgColor indexed="64"/></patternFill></fill></fills>'
+         '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+         '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+         '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+         '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/></cellXfs>'
+         '</styleSheet>'),
+    ]
+    return _zip(files), "%d ورقة" % len(sheets)
+
+
+# ── PowerPoint ──
+_P_NS = ('xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+         'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+         'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"')
+_SW, _SH = 12192000, 6858000
+
+
+def _ptxt(text, size=2000, bold=False, color="222222", bullet=False, algn="r"):
+    rs = "".join('<a:r><a:rPr lang="%s" sz="%d" b="%d" dirty="0"><a:solidFill><a:srgbClr val="%s"/></a:solidFill>'
+                 '<a:latin typeface="Arial"/><a:cs typeface="Arial"/></a:rPr><a:t>%s</a:t></a:r>'
+                 % ("ar-SA" if _AR.search(t) else "en-US", size, 1 if (bold or b) else 0, color, _xe(t))
+                 for t, b in _runs(text))
+    bu = '<a:buFont typeface="Arial"/><a:buChar char="•"/>' if bullet else "<a:buNone/>"
+    mar = ' marR="342900" indent="-342900"' if bullet else ""
+    return '<a:p><a:pPr rtl="%d" algn="%s"%s>%s</a:pPr>%s</a:p>' % (1 if algn == "r" else 0, algn, mar, bu, rs or "<a:endParaRPr/>")
+
+
+def _psp(i, x, y, w, h, paras, fill=None):
+    f = '<a:solidFill><a:srgbClr val="%s"/></a:solidFill>' % fill if fill else "<a:noFill/>"
+    return ('<p:sp><p:nvSpPr><p:cNvPr id="%d" name="t%d"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
+            '<p:spPr><a:xfrm><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>%s</p:spPr>'
+            '<p:txBody><a:bodyPr wrap="square" lIns="91440" rIns="91440"><a:normAutofit/></a:bodyPr><a:lstStyle/>%s</p:txBody></p:sp>'
+            % (i, i, x, y, w, h, f, paras))
+
+
+def _ptable(i, x, y, w, head, rows):
+    n = max([len(head)] + [len(r) for r in rows])
+    rh = 420000
+    cell = lambda t, hdr: ('<a:tc><a:txBody><a:bodyPr/><a:lstStyle/>%s</a:txBody><a:tcPr marL="91440" marR="91440">%s</a:tcPr></a:tc>'
+                           % (_ptxt(t, 1400, hdr), '<a:solidFill><a:srgbClr val="%s"/></a:solidFill>' % ("E7ECF5" if hdr else "FFFFFF")))
+    trs = '<a:tr h="%d">%s</a:tr>' % (rh, "".join(cell(head[c] if c < len(head) else "", True) for c in range(n)))
+    for r in rows[:12]:
+        trs += '<a:tr h="%d">%s</a:tr>' % (rh, "".join(cell(r[c] if c < len(r) else "", False) for c in range(n)))
+    grid = "".join('<a:gridCol w="%d"/>' % (w // n) for _ in range(n))
+    return ('<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="%d" name="tbl%d"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp="1"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr>'
+            '<p:xfrm><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">'
+            '<a:tbl><a:tblPr firstRow="1" rtl="1"/><a:tblGrid>%s</a:tblGrid>%s</a:tbl></a:graphicData></a:graphic></p:graphicFrame>'
+            % (i, i, x, y, w, rh * (min(len(rows), 12) + 1), grid, trs))
+
+
+def _ppic(i, x, y, w, h, rid):
+    return ('<p:pic><p:nvPicPr><p:cNvPr id="%d" name="img%d"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>'
+            '<p:blipFill><a:blip r:embed="%s"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>'
+            '<p:spPr><a:xfrm><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>'
+            % (i, i, rid, x, y, w, h))
+
+
+def make_pptx(title, md):
+    blocks = md_blocks(md)
+    accent = "C4512B"
+    # نقسم المحتوى لشرايح: كل عنوان يبدأ شريحة
+    groups, cur = [], None
+    for b in blocks:
+        if b[0] == "h":
+            cur = {"title": _plain(b[2]), "items": []}
+            groups.append(cur)
+        else:
+            if cur is None:
+                cur = {"title": title, "items": []}
+                groups.append(cur)
+            cur["items"].append(b)
+    slides, media = [], []
+    M = 600000
+    # شريحة العنوان
+    slides.append((_psp(2, M, 2300000, _SW - 2 * M, 1300000, _ptxt(title, 4400, True, "FFFFFF")) +
+                   _psp(3, M, 3600000, _SW - 2 * M, 600000, _ptxt(datetime.date.today().strftime("%Y-%m-%d"), 1800, False, "FBE3DA")),
+                   [], accent))
+    for g in groups:
+        text_items = [b for b in g["items"] if b[0] in ("p", "li", "code")]
+        tables = [b for b in g["items"] if b[0] == "table"]
+        charts = [b for b in g["items"] if b[0] == "chart"]
+        lines = []
+        for b in text_items:
+            if b[0] == "li":
+                lines.append((b[2] + ". " + b[1], False) if b[2] else (b[1], True))
+            else:
+                lines += [(x, True) for x in b[1].split("\n") if x.strip()]
+        chunks = [lines[k:k + 7] for k in range(0, len(lines), 7)] or [[]]
+        for ci, chunk in enumerate(chunks):
+            head = _psp(2, M, 350000, _SW - 2 * M, 900000, _ptxt(g["title"] + (" (تابع)" if ci else ""), 3000, True, accent))
+            rest, rels, idn = "", [], 4
+            y = 1350000
+            if chunk:
+                h = min(450000 * len(chunk) + 200000, 4800000)
+                rest += _psp(3, M, y, _SW - 2 * M, h, "".join(_ptxt(l, 2000, bullet=bu) for l, bu in chunk))
+                y += h + 150000
+            if ci == len(chunks) - 1:
+                for t in tables:
+                    rest += _ptable(idn, M, y, _SW - 2 * M, t[1], t[2])
+                    idn += 1
+                    y += 420000 * (min(len(t[2]), 12) + 1) + 200000
+                for c in charts:
+                    png = chart_png(c[1])
+                    if png:
+                        media.append(png)
+                        rid = "rI%d" % len(media)
+                        rels.append((rid, len(media)))
+                        pw, ph = _png_size(png)
+                        hh = max(_SH - y - 300000, 2000000)
+                        ww = min(int(hh * pw / max(ph, 1)), _SW - 2 * M)
+                        hh = int(ww * ph / max(pw, 1))
+                        rest += _ppic(idn, (_SW - ww) // 2, y, ww, hh, rid)
+                    else:
+                        hd, rw = _chart_table(c[1])
+                        rest += _ptable(idn, M, y, _SW - 2 * M, hd, rw)
+                    idn += 1
+                    y += 2400000
+            slides.append((head + rest, rels, None))
+    files, sld_ids, pres_rels, ct = [], [], [], []
+    for si, (shapes, rels, bg) in enumerate(slides, 1):
+        bgx = ('<p:bg><p:bgPr><a:solidFill><a:srgbClr val="%s"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>' % bg) if bg else ""
+        files.append(("ppt/slides/slide%d.xml" % si,
+                      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld %s><p:cSld>%s<p:spTree>'
+                      '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+                      '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
+                      '%s</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>' % (_P_NS, bgx, shapes)))
+        files.append(("ppt/slides/_rels/slide%d.xml.rels" % si,
+                      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                      '<Relationship Id="rL" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
+                      + "".join('<Relationship Id="%s" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/img%d.png"/>' % r
+                                for r in rels) + '</Relationships>'))
+        sld_ids.append('<p:sldId id="%d" r:id="rS%d"/>' % (255 + si, si))
+        pres_rels.append('<Relationship Id="rS%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide%d.xml"/>' % (si, si))
+        ct.append('<Override PartName="/ppt/slides/slide%d.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>' % si)
+    files += [("ppt/media/img%d.png" % (k + 1), m) for k, m in enumerate(media)]
+    empty_tree = ('<p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+                  '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr></p:spTree>')
+    clr = ''.join('<a:%s><a:srgbClr val="%s"/></a:%s>' % (k, v, k) for k, v in
+                  [("dk1", "000000"), ("lt1", "FFFFFF"), ("dk2", "1F2A44"), ("lt2", "EEECE1"), ("accent1", "C4512B"),
+                   ("accent2", "2B5FB8"), ("accent3", "1F7A4D"), ("accent4", "B8323A"), ("accent5", "7A4FB8"),
+                   ("accent6", "2B9BB8"), ("hlink", "2B5FB8"), ("folHlink", "7A4FB8")])
+    fill3 = '<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>' * 3
+    ln3 = '<a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>' * 3
+    theme = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="mosaadi">'
+             '<a:themeElements><a:clrScheme name="mosaadi">%s</a:clrScheme>'
+             '<a:fontScheme name="mosaadi"><a:majorFont><a:latin typeface="Arial"/><a:ea typeface=""/><a:cs typeface="Arial"/></a:majorFont>'
+             '<a:minorFont><a:latin typeface="Arial"/><a:ea typeface=""/><a:cs typeface="Arial"/></a:minorFont></a:fontScheme>'
+             '<a:fmtScheme name="mosaadi"><a:fillStyleLst>%s</a:fillStyleLst><a:lnStyleLst>%s</a:lnStyleLst>'
+             '<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>'
+             '<a:bgFillStyleLst>%s</a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>' % (clr, fill3, ln3, fill3))
+    files += [
+        ("[Content_Types].xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+         '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+         '<Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/>'
+         '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>'
+         '<Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>'
+         '<Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>'
+         '<Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>'
+         + "".join(ct) + '</Types>'),
+        ("_rels/.rels", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+         '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>'),
+        ("ppt/presentation.xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:presentation %s>'
+         '<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rM"/></p:sldMasterIdLst><p:sldIdLst>%s</p:sldIdLst>'
+         '<p:sldSz cx="%d" cy="%d"/><p:notesSz cx="6858000" cy="9144000"/></p:presentation>' % (_P_NS, "".join(sld_ids), _SW, _SH)),
+        ("ppt/_rels/presentation.xml.rels", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+         '<Relationship Id="rM" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>'
+         '<Relationship Id="rT" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>%s</Relationships>'
+         % "".join(pres_rels)),
+        ("ppt/slideMasters/slideMaster1.xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sldMaster %s>'
+         '<p:cSld><p:bg><p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef></p:bg>%s</p:cSld>'
+         '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>'
+         '<p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rL"/></p:sldLayoutIdLst></p:sldMaster>' % (_P_NS, empty_tree)),
+        ("ppt/slideMasters/_rels/slideMaster1.xml.rels", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+         '<Relationship Id="rL" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
+         '<Relationship Id="rT" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/></Relationships>'),
+        ("ppt/slideLayouts/slideLayout1.xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sldLayout %s type="blank" preserve="1">'
+         '<p:cSld name="Blank">%s</p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>' % (_P_NS, empty_tree)),
+        ("ppt/slideLayouts/_rels/slideLayout1.xml.rels", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+         '<Relationship Id="rM" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>'),
+        ("ppt/theme/theme1.xml", theme),
+    ]
+    return _zip(files), "%d شرايح" % len(slides)
+
+
+EXPORT_FMT = {
+    "docx": (make_docx, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "وورد"),
+    "xlsx": (make_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "إكسل"),
+    "pptx": (make_pptx, "application/vnd.openxmlformats-officedocument.presentationml.presentation", "بوربوينت"),
+}
+
+
+def export_name(title, ext):
+    t = re.sub(r"[\\/:*?\"<>|\n\r\t]+", " ", title or "").strip()[:50] or "مساعدي"
+    return re.sub(r"\s+", "-", t) + "." + ext
 
 
 # ── تقويم iCloud (CalDAV) ──
