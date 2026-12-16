@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.43.0"
+VERSION = "1.44.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -452,6 +452,8 @@ class Gateway(BaseHTTPRequestHandler):
                 return self.image_settings_api(u, method)
             if path == "/gateway/image" and method == "POST" or path.startswith("/gateway/image/job/"):
                 return self.image_api(u, method, path)
+            if path.startswith("/gateway/calendar"):
+                return self.calendar_api(u, method, path)
             if path == "/gateway/travel":
                 return self.travel_api(u, method)
             if path == "/gateway/dine":
@@ -909,6 +911,57 @@ class Gateway(BaseHTTPRequestHandler):
         if "NO" not in out:
             return self.reply(200, {"exists": None, "error": "ما قدرت أوصل للسيرفر."})
         return self.reply(200, {"exists": False, "suggest": backup_path_suggest(sv, path)})
+
+    def calendar_api(self, u, method, path):
+        if u["role"] != "owner":
+            return self.error(403, "تقويم iCloud للمالك بس.")
+        cfg = ical_load()
+        if path == "/gateway/calendar":
+            if method == "POST":
+                req = json.loads(self.body() or b"{}")
+                if req.get("action") == "unlink":
+                    ical_save({})
+                    return self.reply(200, ical_public({}))
+                if req.get("action") == "refresh" and cfg.get("home"):
+                    try:
+                        cfg["cals"] = ical_list(cfg["home"], (cfg["user"], cfg["pass"]))
+                    except Exception as e:
+                        return self.error(502, str(e))
+                ids = {c["id"] for c in cfg.get("cals", [])}
+                if isinstance(req.get("on"), list):
+                    cfg["on"] = [x for x in req["on"] if x in ids]
+                if req.get("add_to") in ids:
+                    cfg["add_to"] = req["add_to"]
+                if "remind" in req:
+                    cfg["remind"] = max(0, min(int(_num(req["remind"]) or 0), 24 * 60))
+                if cfg.get("user"):
+                    ical_save(cfg)
+            return self.reply(200, ical_public(cfg))
+        if path == "/gateway/calendar/events" and method == "GET":
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            try:
+                a = datetime.datetime.strptime(q["from"][0], "%Y-%m-%d")
+                b = datetime.datetime.strptime(q["to"][0], "%Y-%m-%d")
+            except (KeyError, ValueError):
+                return self.error(400, "التاريخ غلط.")
+            if not cfg.get("user"):
+                return self.error(409, "iCloud مو مربوط. اربطه من الماك: python3 gateway.py icloud-link")
+            if (b - a).days > 62:
+                b = a + datetime.timedelta(days=62)
+            try:
+                return self.reply(200, {"events": ical_events(a, b, cfg)})
+            except Exception as e:
+                return self.error(502, str(e))
+        if path == "/gateway/calendar/event" and method == "POST":
+            req = json.loads(self.body() or b"{}")
+            try:
+                name = ical_add(req, cfg)
+            except ValueError:
+                return self.error(400, "وقت الموعد غلط.")
+            except Exception as e:
+                return self.error(502, str(e))
+            return self.reply(200, {"ok": True, "calendar": name})
+        return self.error(404, "مو موجود")
 
     def spend_api(self, u, method):
         if u["role"] != "owner":
@@ -3238,15 +3291,17 @@ def image_prompt_en(prompt, edit=False):
 
 def image_prompt_ok(prompt):
     """للعائلة: ما نرسم محتوى جنسي أو عنيف أو لأشخاص حقيقيين."""
-    if re.search(r"(عاري|عارية|سكس|جنس|nude|naked|nsfw|sex|porn|gore|دم|قتل|blood|kill)", prompt, re.I):
+    # كلمات كاملة بس: «دم» ما تمسك «استخدم» ولا «مقدمة»
+    if re.search(r"(?<!\w)(عاري|عارية|عريان|سكس|جنس|جنسي|إباحي|اباحي|nude|naked|nsfw|sex|sexy|porn|gore|دم|دماء|قتل|ذبح|blood|kill)(?!\w)",
+                 prompt, re.I):
         return False
     try:
         out = ask_json(pick_local_model(), ('Is this image request safe for a family app (no sexual content, no gore, '
                                             'no real identifiable people, no hate)? Reply JSON {"ok": true|false}.\nRequest: %s') % prompt,
                        timeout=60, num_ctx=2048)
-        return bool(out.get("ok", True))
+        return out.get("ok") is True
     except Exception:
-        return True
+        return False   # لو ما قدرنا نتأكد، ما نرسم للعائلة
 
 
 def ask_json(model, prompt, timeout=300, num_ctx=8192):
@@ -9113,6 +9168,288 @@ def services(u=None):
     return sorted(set(names))
 
 
+# ── تقويم iCloud (CalDAV) ──
+# - للمالك بس. الإيميل وكلمة السر الخاصة بالتطبيق في icloud.json (600) على الماك، وما ترجع للتطبيق أبداً.
+# - الربط من الطرفية على الماك: python3 gateway.py icloud-link
+# - تنبيه قبل الموعد بالمدة اللي يختارها (تشيك كل ٥ دقايق).
+ICLOUD = os.path.join(HOME, "icloud.json")
+CAL_STATE = os.path.join(HOME, "cal_reminded.json")
+_CAL_LOCK = threading.Lock()
+DAV_NS = {"d": "DAV:", "c": "urn:ietf:params:xml:ns:caldav", "a": "http://apple.com/ns/ical/"}
+
+
+def ical_load():
+    return load(ICLOUD, {})
+
+
+def ical_save(d):
+    save(ICLOUD, d)
+    try:
+        os.chmod(ICLOUD, 0o600)
+    except OSError:
+        pass
+
+
+def dav(method, url, body=None, depth=None, auth=None, ctype="application/xml; charset=utf-8", extra=None, timeout=30):
+    """طلب WebDAV، ويلحق التحويلات بنفسه (urllib ما يلحقها لـ PROPFIND/REPORT)."""
+    import xml.etree.ElementTree as ET  # noqa
+    for _ in range(5):
+        h = {"Authorization": "Basic " + base64.b64encode(("%s:%s" % auth).encode()).decode(), "User-Agent": "mosaadi"}
+        if body is not None:
+            h["Content-Type"] = ctype
+        if depth is not None:
+            h["Depth"] = str(depth)
+        h.update(extra or {})
+        req = urllib.request.Request(url, data=body.encode() if isinstance(body, str) else body, headers=h, method=method)
+        try:
+            r = urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout)
+            return r.status, r.read(), url
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 307, 308) and e.headers.get("Location"):
+                url = urllib.parse.urljoin(url, e.headers["Location"])
+                continue
+            if e.code == 401:
+                raise RuntimeError("iCloud رفض الدخول. تأكد من الإيميل وكلمة السر الخاصة بالتطبيق (مو كلمة سر حسابك).")
+            raise RuntimeError("iCloud رجّع %d" % e.code)
+    raise RuntimeError("تحويلات كثيرة من iCloud")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def _dav_x(data):
+    import xml.etree.ElementTree as ET
+    return ET.fromstring(data)
+
+
+def ical_discover(user, pw):
+    """يلقى بيت التقاويم وقائمتها."""
+    auth = (user, pw)
+    body = ('<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>')
+    _, data, url = dav("PROPFIND", "https://caldav.icloud.com/", body, 0, auth)
+    p = _dav_x(data).find(".//d:current-user-principal/d:href", DAV_NS)
+    if p is None:
+        raise RuntimeError("ما لقيت حسابك في iCloud")
+    principal = urllib.parse.urljoin(url, p.text.strip())
+    body = ('<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+            '<d:prop><c:calendar-home-set/></d:prop></d:propfind>')
+    _, data, url = dav("PROPFIND", principal, body, 0, auth)
+    h = _dav_x(data).find(".//c:calendar-home-set/d:href", DAV_NS)
+    if h is None:
+        raise RuntimeError("ما لقيت التقاويم في iCloud")
+    home = urllib.parse.urljoin(url, h.text.strip())
+    return home, ical_list(home, auth)
+
+
+def ical_list(home, auth):
+    body = ('<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+            '<d:prop><d:displayname/><d:resourcetype/><c:supported-calendar-component-set/></d:prop></d:propfind>')
+    _, data, url = dav("PROPFIND", home, body, 1, auth)
+    out = []
+    for r in _dav_x(data).findall("d:response", DAV_NS):
+        href = r.findtext("d:href", "", DAV_NS).strip()
+        if r.find(".//d:resourcetype/c:calendar", DAV_NS) is None:
+            continue
+        comps = [x.get("name") for x in r.findall(".//c:supported-calendar-component-set/c:comp", DAV_NS)]
+        if comps and "VEVENT" not in comps:
+            continue   # التذكيرات (VTODO) مو مواعيد
+        name = r.findtext(".//d:displayname", "", DAV_NS).strip() or "تقويم"
+        out.append({"id": urllib.parse.urljoin(url, href), "name": name[:60]})
+    return out
+
+
+def _ics_unfold(text):
+    return re.sub(r"\r?\n[ \t]", "", text).splitlines()
+
+
+def _ics_text(v):
+    return v.replace("\\n", "\n").replace("\\N", "\n").replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\")
+
+
+def _ics_time(params, v):
+    """يرجع (وقت محلي, طول اليوم؟)."""
+    v = v.strip()
+    if "VALUE=DATE" in params.upper() or re.fullmatch(r"\d{8}", v):
+        d = datetime.datetime.strptime(v[:8], "%Y%m%d")
+        return d, True
+    if v.endswith("Z"):
+        t = datetime.datetime.strptime(v, "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+        return t.astimezone().replace(tzinfo=None), False
+    t = datetime.datetime.strptime(v[:15], "%Y%m%dT%H%M%S")
+    m = re.search(r"TZID=([^;:]+)", params)
+    if m:
+        try:
+            from zoneinfo import ZoneInfo
+            return t.replace(tzinfo=ZoneInfo(m.group(1).strip('"'))).astimezone().replace(tzinfo=None), False
+        except Exception:
+            pass
+    return t, False
+
+
+def ics_events(text):
+    evs, cur = [], None
+    for line in _ics_unfold(text):
+        if line == "BEGIN:VEVENT":
+            cur = {}
+        elif line == "END:VEVENT" and cur is not None:
+            if cur.get("start") and cur.get("status") != "CANCELLED":
+                evs.append(cur)
+            cur = None
+        elif cur is not None and ":" in line:
+            k, v = line.split(":", 1)
+            name, _, params = k.partition(";")
+            name = name.upper()
+            try:
+                if name == "DTSTART":
+                    cur["start"], cur["all_day"] = _ics_time(params, v)
+                elif name == "DTEND":
+                    cur["end"], _ = _ics_time(params, v)
+                elif name == "SUMMARY":
+                    cur["title"] = _ics_text(v)[:200]
+                elif name == "LOCATION":
+                    cur["location"] = _ics_text(v)[:200]
+                elif name == "UID":
+                    cur["uid"] = v.strip()[:200]
+                elif name == "STATUS":
+                    cur["status"] = v.strip().upper()
+            except ValueError:
+                pass
+    return evs
+
+
+def ical_events(start, end, cfg=None):
+    """مواعيد iCloud بين وقتين محليين (datetime)، من التقاويم المختارة، مع المتكررة."""
+    cfg = cfg or ical_load()
+    if not cfg.get("user"):
+        return []
+    auth = (cfg["user"], cfg["pass"])
+    on = set(cfg.get("on") or [c["id"] for c in cfg.get("cals", [])])
+    zs = lambda d: d.astimezone(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    body = ('<?xml version="1.0"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+            '<d:prop><c:calendar-data><c:expand start="%s" end="%s"/></c:calendar-data></d:prop>'
+            '<c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT">'
+            '<c:time-range start="%s" end="%s"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>'
+            ) % (zs(start.astimezone()), zs(end.astimezone()), zs(start.astimezone()), zs(end.astimezone()))
+    out = []
+    for c in cfg.get("cals", []):
+        if c["id"] not in on:
+            continue
+        try:
+            _, data, _ = dav("REPORT", c["id"], body, 1, auth)
+        except Exception as e:
+            sys.stderr.write("icloud %s: %s\n" % (c["name"], e))
+            continue
+        for r in _dav_x(data).findall(".//c:calendar-data", DAV_NS):
+            for e in ics_events(r.text or ""):
+                s = e["start"]
+                en = e.get("end") or (s + datetime.timedelta(days=1) if e["all_day"] else s)
+                if en <= start or s >= end:
+                    continue
+                out.append({"title": e.get("title") or "(بدون عنوان)", "location": e.get("location", ""),
+                            "all_day": e["all_day"], "start": s.strftime("%Y-%m-%dT%H:%M"),
+                            "end": en.strftime("%Y-%m-%dT%H:%M"), "calendar": c["name"],
+                            "uid": e.get("uid", "")})
+    out.sort(key=lambda x: x["start"])
+    seen, uniq = set(), []
+    for e in out:
+        k = (e["uid"] or e["title"], e["start"])
+        if k not in seen:
+            seen.add(k)
+            uniq.append(e)
+    return uniq[:300]
+
+
+def _ics_esc(s):
+    return str(s).replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
+
+
+def ical_add(ev, cfg=None):
+    cfg = cfg or ical_load()
+    if not cfg.get("user"):
+        raise RuntimeError("iCloud مو مربوط")
+    cal = cfg.get("add_to") or (cfg.get("cals") or [{}])[0].get("id")
+    if not cal:
+        raise RuntimeError("ما فيه تقويم في iCloud")
+    uid = "%s@mosaadi" % secrets.token_hex(12)
+    s = datetime.datetime.strptime(ev["start"][:16], "%Y-%m-%dT%H:%M")
+    try:
+        e = datetime.datetime.strptime((ev.get("end") or "")[:16], "%Y-%m-%dT%H:%M")
+    except ValueError:
+        e = s + datetime.timedelta(hours=1)
+    if e <= s:
+        e = s + datetime.timedelta(hours=1)
+    utc = lambda d: d.astimezone().astimezone(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    if ev.get("all_day"):
+        span = "DTSTART;VALUE=DATE:%s\r\nDTEND;VALUE=DATE:%s\r\n" % (
+            s.strftime("%Y%m%d"), (s + datetime.timedelta(days=1)).strftime("%Y%m%d"))
+    else:
+        span = "DTSTART:%s\r\nDTEND:%s\r\n" % (utc(s), utc(e))
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//mosaadi//AR", "BEGIN:VEVENT", "UID:" + uid,
+             "DTSTAMP:" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
+             "SUMMARY:" + _ics_esc(str(ev.get("title") or "موعد")[:200])]
+    if ev.get("location"):
+        lines.append("LOCATION:" + _ics_esc(str(ev["location"])[:200]))
+    if ev.get("notes"):
+        lines.append("DESCRIPTION:" + _ics_esc(str(ev["notes"])[:2000]))
+    ics = "\r\n".join(lines) + "\r\n" + span + "END:VEVENT\r\nEND:VCALENDAR\r\n"
+    dav("PUT", cal.rstrip("/") + "/" + uid.split("@")[0] + ".ics", ics, None, (cfg["user"], cfg["pass"]),
+        ctype="text/calendar; charset=utf-8", extra={"If-None-Match": "*"})
+    return next((c["name"] for c in cfg.get("cals", []) if c["id"] == cal), "iCloud")
+
+
+def ical_public(cfg):
+    u = cfg.get("user", "")
+    masked = (u[:min(2, u.find("@"))] + "•••" + u[u.find("@"):]) if "@" in u else ""
+    on = cfg.get("on") or [c["id"] for c in cfg.get("cals", [])]
+    return {"linked": bool(u), "user": masked, "add_to": cfg.get("add_to") or "",
+            "remind": int(cfg.get("remind", 30)),
+            "calendars": [{"id": c["id"], "name": c["name"], "on": c["id"] in on} for c in cfg.get("cals", [])]}
+
+
+def cal_tick():
+    """تنبيه قبل الموعد: كل ٥ دقايق نشوف الساعات الجاية."""
+    cfg = ical_load()
+    lead = int(cfg.get("remind", 30))
+    if not cfg.get("user") or lead <= 0:
+        return
+    owners = [u["id"] for u in load(USERS, {"users": []})["users"] if u.get("role") == "owner"]
+    if not owners:
+        return
+    now = datetime.datetime.now()
+    sent = load(CAL_STATE, {})
+    sent = {k: v for k, v in sent.items() if v > time.time() - 3 * 86400}
+    for e in ical_events(now - datetime.timedelta(hours=1), now + datetime.timedelta(hours=26), cfg):
+        s = datetime.datetime.strptime(e["start"], "%Y-%m-%dT%H:%M")
+        if e["all_day"]:
+            at = s.replace(hour=8)          # موعد طول اليوم: نذكّر الساعة ٨ الصبح
+            body = "اليوم · " + e["title"]
+        else:
+            at = s - datetime.timedelta(minutes=lead)
+            mins = int((s - now).total_seconds() // 60)
+            when = "بعد %d دقيقة" % mins if mins < 60 else "بعد %s ساعة" % round(mins / 60, 1)
+            body = "%s · %s" % (e["title"], s.strftime("%H:%M")) + (" · " + e["location"] if e["location"] else "")
+        key = "%s|%s" % (e["uid"] or e["title"], e["start"])
+        if key in sent or not (at <= now < (s if not e["all_day"] else s + datetime.timedelta(days=1))):
+            continue
+        title = "موعد اليوم" if e["all_day"] else "موعد " + when
+        for uid in owners:
+            send_push(uid, title, body, {"type": "calendar"})
+        sent[key] = time.time()
+    save(CAL_STATE, sent)
+
+
+def cal_worker():
+    while True:
+        time.sleep(300)
+        try:
+            with _CAL_LOCK:
+                cal_tick()
+        except Exception as e:
+            sys.stderr.write("calendar: %s\n" % e)
+
+
 # ─────────── الأوامر ───────────
 
 def main():
@@ -9136,8 +9473,29 @@ def main():
         threading.Thread(target=live_worker, daemon=True).start()
         threading.Thread(target=t17_worker, daemon=True).start()
         threading.Thread(target=spend_worker, daemon=True).start()
+        threading.Thread(target=cal_worker, daemon=True).start()
         print("البوابة شغالة على %s:%d" % (host, port), flush=True)
         server.serve_forever()
+
+    elif cmd == "icloud-link":
+        import getpass
+        print("\n  ربط تقويم iCloud (مرة وحدة)")
+        print("  سوّ كلمة سر خاصة بالتطبيق من: https://account.apple.com ← تسجيل الدخول والأمان ← كلمات السر الخاصة بالتطبيقات\n")
+        user = input("  إيميل Apple ID: ").strip()
+        pw = getpass.getpass("  كلمة السر الخاصة بالتطبيق (xxxx-xxxx-xxxx-xxxx): ").strip()
+        try:
+            home, cals = ical_discover(user, pw)
+        except Exception as e:
+            print("  ما زبط: %s" % e)
+            sys.exit(1)
+        ical_save({"user": user, "pass": pw, "home": home, "cals": cals, "on": [c["id"] for c in cals],
+                   "add_to": cals[0]["id"] if cals else "", "remind": 30})
+        print("\n  تم ✓ لقيت %d تقويم: %s" % (len(cals), "، ".join(c["name"] for c in cals)))
+        print("  اختر التقاويم ووين تنحفظ المواعيد من التطبيق: الإعدادات ← التقويم.\n")
+
+    elif cmd == "icloud-unlink":
+        ical_save({})
+        print("تم ✓ انشال ربط iCloud. احذف الكلمة من account.apple.com بعد.")
 
     elif cmd == "version":
         print(VERSION)
