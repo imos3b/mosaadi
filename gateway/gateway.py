@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.45.2"
+VERSION = "1.45.3"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -6036,6 +6036,43 @@ def _github_zip(owner, repo, ref=""):
     raise err
 
 
+def _github_tree_files(owner, repo, ref="", sub=""):
+    """للمستودعات الكبيرة (الأرشيف أكبر من الحد): نقرأ قائمة الملفات من GitHub،
+    ونجيب بس مجلدات المهارات (اللي فيها SKILL.md) ملف ملف."""
+    o, r = urllib.parse.quote(owner), urllib.parse.quote(repo)
+    api = "https://api.github.com/repos/%s/%s" % (o, r)
+    if not ref:
+        ref = json.loads(_http_get(api, 2_000_000)).get("default_branch") or "main"
+    tree = json.loads(_http_get("%s/git/trees/%s?recursive=1" % (api, urllib.parse.quote(ref, safe="")), 30_000_000))
+    blobs = {t["path"]: t.get("size", 0) for t in tree.get("tree", []) if t.get("type") == "blob"}
+    sub = sub.strip("/")
+    dirs = sorted({p.rsplit("/", 1)[0] if "/" in p else "" for p in blobs
+                   if p.rsplit("/", 1)[-1].lower() == "skill.md" and (not sub or p == sub or p.startswith(sub + "/"))})[:30]
+    if not dirs:
+        raise ValueError("ما لقيت SKILL.md في المستودع%s." % (" (القائمة ناقصة لأنه كبير مرة)" if tree.get("truncated") else ""))
+    want, total = [], 0
+    for path, size in sorted(blobs.items()):
+        if size > 2_000_000 or "__MACOSX" in path:
+            continue
+        # أقرب مجلد مهارة يحتوي الملف (الملفات المرافقة بس، مو المستودع كله)
+        if not any(path.startswith(d + "/") if d else "/" not in path or path.lower().endswith("skill.md") for d in dirs):
+            continue
+        total += size
+        if total > 30_000_000 or len(want) >= 400:
+            break
+        want.append(path)
+    from concurrent.futures import ThreadPoolExecutor
+
+    def get(path):
+        url = "https://raw.githubusercontent.com/%s/%s/%s/%s" % (o, r, urllib.parse.quote(ref, safe="/"), urllib.parse.quote(path))
+        try:
+            return path, _http_get(url, 2_000_000)
+        except Exception:
+            return path, None
+    with ThreadPoolExecutor(8) as ex:
+        return {p: d for p, d in ex.map(get, want) if d is not None}
+
+
 def skill_from_url(url):
     """رابط GitHub (مستودع، مجلد، ملف SKILL.md، raw، gist) أو رابط مباشر لملف SKILL.md أو .skill/.zip."""
     url = url.strip()
@@ -6051,7 +6088,11 @@ def skill_from_url(url):
             # الفرع ممكن يكون فيه «/»: نجرّب من الأطول للأقصر لين يطلع ملف المستودع
             rest = parts[3:]
             ref, sub = rest[0], "/".join(rest[1:])
-        files = _zip_files(_github_zip(owner, repo, ref), strip_top=True)
+        try:
+            files = _zip_files(_github_zip(owner, repo, ref), strip_top=True)
+        except ValueError:
+            # المستودع كبير (فيديوهات، صور…): نجيب مجلدات المهارات بس
+            files = _github_tree_files(owner, repo, ref, sub[:-len("SKILL.md")].rstrip("/") if sub.lower().endswith("skill.md") else sub)
         if sub.lower().endswith("skill.md"):
             sub = sub.rsplit("/", 1)[0] if "/" in sub else ""
         elif sub and not any(k.startswith(sub + "/") for k in files):
