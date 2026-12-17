@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.45.4"
+VERSION = "1.45.5"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -4844,7 +4844,17 @@ def ship_sms(uid, items):
     ships = load(path, [])
     now = int(time.time())
     news, changed, new_num = [], False, False
+    # تنظيف مرة وحدة: شحنات انسوت من رسايل قديمة (قبل ما نشيّك على تاريخ الرسالة)
+    if any(x.get("source") == "sms" and "msg_at" not in x for x in ships):
+        ships = [x for x in ships if not (x.get("source") == "sms" and "msg_at" not in x)]
+        changed = True
+    # الأقدم أول عشان آخر حالة هي اللي تبقى
+    items = sorted(items, key=lambda it: _num(it.get("at")) if isinstance(it, dict) else 0)
     for it in items:
+        # رسالة شحن قديمة (أكثر من ١٤ يوم): الشحنة خلصت، ما نسوي منها شحنة ولا تنبيه
+        at = int(_num(it.get("at")) or now)
+        if now - at > 14 * 86400:
+            continue
         text = str(it.get("text") or "")[:1500]
         sender = str(it.get("sender") or "")[:40]
         if not ship_like(text, sender):
@@ -4870,7 +4880,7 @@ def ship_sms(uid, items):
             if not num:
                 continue
             rec = {"key": _key("ship", num), "vendor": vendor, "carrier": carrier, "tracking": num, "status": "",
-                   "created": now, "updated": now, "source": "sms"}
+                   "created": now, "updated": now, "source": "sms", "msg_at": at}
             ships.append(rec)
             changed = True
         if num and not t17_plausible(rec.get("tracking", ""), True):
@@ -4889,6 +4899,7 @@ def ship_sms(uid, items):
             rec["delivered"] = now
         rec["updated"] = now
         rec["sms_at"] = now
+        rec["msg_at"] = max(at, rec.get("msg_at", 0))
         changed = True
     if changed:
         save(path, ships[-40:])
@@ -10273,6 +10284,12 @@ def main():
         threading.Thread(target=t17_worker, daemon=True).start()
         threading.Thread(target=spend_worker, daemon=True).start()
         threading.Thread(target=cal_worker, daemon=True).start()
+        # شحنات قديمة انسوت من رسايل قديمة: نشيلها مرة وحدة
+        for _u in load(USERS, {"users": []})["users"]:
+            try:
+                ship_sms(_u["id"], [])
+            except Exception:
+                pass
         print("البوابة شغالة على %s:%d" % (host, port), flush=True)
         server.serve_forever()
 
