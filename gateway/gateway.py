@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.45.3"
+VERSION = "1.45.4"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -6808,7 +6808,8 @@ def spend_guess(m):
            "transfer_out" if re.search(r"حوالة|transfer", t, re.I) else
            "withdrawal" if re.search(r"سحب|withdraw|ATM|صراف", t, re.I) else
            "bill" if re.search(r"سداد|فاتورة|bill", t, re.I) else
-           "purchase" if re.search(r"شراء|purchase|POS|مدى|mada|apple pay|used (?:for|at)|spent|charged", t, re.I) else "other")
+           "purchase" if re.search(r"شراء|purchase|POS|مدى|mada|apple pay|used (?:for|at)|spent|charged|"
+                                   r"(?:تم )?استخدام بطاقت|استخدمت بطاقت|your card (?:was|has been) used|عملية (?:على|ب)بطاقت", t, re.I) else "other")
     a = AMOUNT_RE.search(t)
     n = re.search(r"\d[\d,]*(?:\.\d{1,2})?", a.group(0)) if a else None
     amt = _num(n.group(0)) if n else 0
@@ -6834,7 +6835,7 @@ def spend_guess(m):
     if mer:
         merchant = re.split(r"\s+(?:was|on|card|using|with|for|بطاقة|بتاريخ|في|عبر)\b|\s+\d|[،,.]", mer.group(1).strip(), maxsplit=1, flags=re.I)[0]
         merchant = " ".join(merchant.split()[:3])
-    card = re.search(r"(?:ending(?: in)?|تنتهي ب|\*|x{2,}|•+|بطاقة[^\d\n]{0,12})\s*(\d{4})\b", t, re.I)
+    card = re.search(r"(?:ending(?: in)?|تنتهي ب|المنتهية ب(?:الرقم)?|منتهية ب(?:الرقم)?|\*|x{2,}|•+|بطاقة[^\d\n]{0,12})\s*(\d{4})\b", t, re.I)
     return {"type": typ, "amount": amt, "currency": cur, "merchant": merchant[:40],
             "card": card.group(1) if card else "", "category": cat_hint(merchant, t)}
 
@@ -6874,6 +6875,10 @@ def spend_parse(msgs, model):
                 sys.stderr.write("spend parse: %s\n" % e)
         for i, m in enumerate(batch):
             x = items.get(i) or spend_guess(m)
+            if str(x.get("type", "other")) in ("other", "otp"):
+                g = spend_guess(m)   # الموديل ما عرفها، والتقريب يشوفها عملية («تم استخدام بطاقتك…»)
+                if g["type"] not in ("other", "declined", "transfer_in") and g["amount"] > 0:
+                    x = {**g, "merchant": x.get("merchant") or g["merchant"], "card": x.get("card") or g["card"]}
             typ = str(x.get("type", "other"))
             amt = _num(x.get("amount"))
             if typ in ("otp", "other", "declined", "transfer_in", "card_payment") or amt <= 0:
@@ -6895,6 +6900,7 @@ def spend_parse(msgs, model):
 
 
 SMS_SRC = {"sms", "iphone", "android", "paste"}
+SPEND_PARSER_V = 2   # زِده لما يتحسن قارئ الرسايل
 
 
 def _fp(t):
@@ -7020,6 +7026,9 @@ def spend_ingest(uid, msgs, src, parsed=None):
         st = d["settings"]
         if not st["enabled"]:
             return
+        if d.get("parser_v", 0) < SPEND_PARSER_V:
+            # القارئ تحسّن: الرسايل اللي ما فهمناها قبل نقرأها من جديد لو انرسلت مرة ثانية
+            d["seen_phone"], d["parser_v"] = [], SPEND_PARSER_V
         msgs = [m for m in msgs if m["id"] not in d["tx"] and m["id"] not in d.get("seen_phone", [])]
         if not msgs:
             return
