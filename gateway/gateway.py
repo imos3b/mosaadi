@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.45.5"
+VERSION = "1.45.6"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -6649,6 +6649,9 @@ def spend_file(uid):
 def spend_load(uid):
     d = load(spend_file(uid), {})
     d.setdefault("tx", {})
+    # عروض انحسبت عمليات قبل (رسايل وإيميلات دعاية): نشيلها
+    for k in [k for k, t in d["tx"].items() if spend_is_promo(t.get("text", "") + " " + t.get("subject", ""))]:
+        d["tx"].pop(k, None)
     d.setdefault("cards", {})
     d.setdefault("sms_row", 0)
     d.setdefault("mail_at", 0)
@@ -6864,6 +6867,18 @@ Messages:
 %s"""
 
 
+# رسايل العروض والدعايات («استرداد نقدي عند إنفاق 10,000 ريال…»): فيها مبالغ بس ما هي عمليات
+PROMO_RE = re.compile(r"(عرض|عروض|العرض|استرداد نقدي|الاسترداد النقدي|كاش ?باك|cash ?back|نقاط(?! ?البيع)|نقطة|Membership Rewards|rewards|"
+                      r"مكافآت|احصل على|اكسب|سجّ?ل الآن|استمتع|خلال الفترة|ساري حتى|الشروط والأحكام|T&C|\boffer\b|\bearn\b|promo|"
+                      r"خصم \d+ ?[%٪]|discount|لا تفوّ?ت|عزيزي عضو البطاقة)", re.I)
+TXN_RE = re.compile(r"(تم (?:استخدام|خصم|الشراء|شراء|سحب|سداد)|عملية (?:شراء|سحب)|بطاقتك المنتهية|المنتهية بالرقم|"
+                    r"نقاط البيع|\bPOS\b|[*•x]+\d{4}\b|بطاقة[^\d\n]{0,25}\d{4}|card[^\d\n]{0,15}\d{4}|شراء (?:عبر|انترنت|إنترنت|محلي|دولي)|ending (?:in )?\d{4}|approved|declined|مرفوضة|تمت عملية|was used|has been used|purchase (?:of|at)|مبلغ العملية)", re.I)
+
+
+def spend_is_promo(text):
+    return bool(PROMO_RE.search(text or "")) and not TXN_RE.search(text or "")
+
+
 def spend_parse(msgs, model):
     out = {}
     cands = []
@@ -6872,6 +6887,8 @@ def spend_parse(msgs, model):
             continue
         if not AMOUNT_RE.search(m["text"]) or not BUY_RE.search(m["text"]):
             continue
+        if spend_is_promo(m["text"]):
+            continue   # عرض أو دعاية، مو عملية
         cands.append(m)
     for k in range(0, len(cands), 12):
         batch = cands[k:k + 12]
