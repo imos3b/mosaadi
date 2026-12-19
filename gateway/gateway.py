@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.45.6"
+VERSION = "1.45.8"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -1028,6 +1028,7 @@ class Gateway(BaseHTTPRequestHandler):
                         return self.error(404, "ما لقيت العملية.")
                     if req.get("category") in SPEND_CATS:
                         t["category"] = req["category"]
+                        t["cat_user"] = True
                     if "excluded" in req:
                         t["excluded"] = bool(req["excluded"])
                 elif act in ("ingest", "paste", "applepay"):
@@ -1073,6 +1074,7 @@ class Gateway(BaseHTTPRequestHandler):
                     return self.error(422, "ما لقيت فيها عملية شراء أو مبلغ.")
                 if req.get("category") in SPEND_CATS:
                     tx["category"] = req["category"]
+                    tx["cat_user"] = True
                 if req.get("merchant"):
                     tx["merchant"] = _norm(str(req["merchant"]))[:40]
                 if not req.get("save"):
@@ -6652,6 +6654,13 @@ def spend_load(uid):
     # عروض انحسبت عمليات قبل (رسايل وإيميلات دعاية): نشيلها
     for k in [k for k, t in d["tx"].items() if spend_is_promo(t.get("text", "") + " " + t.get("subject", ""))]:
         d["tx"].pop(k, None)
+    for t in d["tx"].values():
+        # شحن محفظة انحسب مصروف قبل
+        if t.get("type") in SPEND_COUNTED and spend_is_topup(t):
+            t["type"] = "topup"
+        # «اشتراكات» على شي مو اشتراك (وأنت ما صنّفته بنفسك)
+        if t.get("category") == "اشتراكات" and not t.get("cat_user") and not KNOWN_SUBS.search(t.get("merchant", "")):
+            t["category"] = cat_hint(t.get("merchant", ""), t.get("text", ""))
     d.setdefault("cards", {})
     d.setdefault("sms_row", 0)
     d.setdefault("mail_at", 0)
@@ -6875,6 +6884,31 @@ TXN_RE = re.compile(r"(تم (?:استخدام|خصم|الشراء|شراء|سح�
                     r"نقاط البيع|\bPOS\b|[*•x]+\d{4}\b|بطاقة[^\d\n]{0,25}\d{4}|card[^\d\n]{0,15}\d{4}|شراء (?:عبر|انترنت|إنترنت|محلي|دولي)|ending (?:in )?\d{4}|approved|declined|مرفوضة|تمت عملية|was used|has been used|purchase (?:of|at)|مبلغ العملية)", re.I)
 
 
+# شحن المحفظة (من بطاقتك لمحفظة STC Bank / urpay / برق…): فلوسك تنتقل، مو مصروف.
+# المصروف الحقيقي ينحسب لما تصرف من المحفظة نفسها (رسالتها لحالها).
+WALLET_RE = re.compile(r"stc ?bank|stc ?pay|stcpay|اس تي سي|urpay|يو ?ار ?باي|يوآر ?باي|\bbarq\b|برق|mobily ?pay|موبايلي ?باي|"
+                       r"tweeq|تويق|hala ?(?:wallet|pay)|friendi ?pay|alinma ?pay|انماء ?باي|wallet|محفظ", re.I)
+TOPUP_RE = re.compile(r"(?:شحن|تعبئة|إضافة|اضافة)\s+(?:ال)?(?:رصيد|محفظ|حساب|أموال|اموال|مبلغ)|top.?up|add(?:ed)? (?:money|funds)|"
+                      r"إيداع في (?:ال)?محفظ|تم إيداع|تم ايداع", re.I)
+# اشتراكات معروفة: غيرها لازم يتكرر بمبلغ قريب أكثر من مرة عشان يصير «اشتراك»
+KNOWN_SUBS = re.compile(r"netflix|نتفلكس|youtube|يوتيوب|google ?(?:one|play|storage)|spotify|سبوتيفاي|anghami|أنغامي|apple\.com|apple ?(?:music|tv|one)|"
+                        r"itunes|icloud|shahid|شاهد|\bosn\b|starz|disney|prime ?video|amazon ?prime|microsoft|office ?365|xbox|playstation|\bpsn\b|"
+                        r"nintendo|chatgpt|openai|anthropic|claude|adobe|canva|notion|dropbox|github|zoom|linkedin|duolingo|plus\b|بلس|"
+                        r"stc ?tv|jawwy|\btod\b|bein|telfaz|deezer|audible|kindle|patreon|medium|gym|fitness|نادي|اشتراك|subscription", re.I)
+SUB_NOT = ("بنزين", "بقالة", "مطاعم وتوصيل")
+
+
+def spend_is_topup(t):
+    """شحن محفظة من بطاقة/بنك ثاني (مو صرف من داخل المحفظة)."""
+    text, merchant, bank = t.get("text", ""), t.get("merchant", ""), t.get("bank_name", "")
+    if TOPUP_RE.search(text):
+        return True
+    if not merchant or not WALLET_RE.search(merchant):
+        return False
+    # المحفظة اسمها هو «المتجر»: إما رسالة بنكك إنك دفعت للمحفظة، أو رسالة المحفظة إن رصيدك انشحن
+    return not WALLET_RE.search(bank) or _sub_key(merchant) == _sub_key(bank)
+
+
 def spend_is_promo(text):
     return bool(PROMO_RE.search(text or "")) and not TXN_RE.search(text or "")
 
@@ -6917,8 +6951,13 @@ def spend_parse(msgs, model):
             if cur != "SAR" and not sar:
                 sar, approx = round(amt * FX.get(cur, 1.0), 2), True
             cat = x.get("category") if x.get("category") in SPEND_CATS else "ثاني"
+            if cat == "اشتراكات" and not KNOWN_SUBS.search(str(x.get("merchant") or "") + " " + m["text"][:200]):
+                cat = "ثاني"   # الموديل يحط «اشتراكات» على أي شي: نتأكد إنه اشتراك معروف
             if cat == "ثاني":
                 cat = cat_hint(str(x.get("merchant") or ""), m["text"])
+            if typ in SPEND_COUNTED and spend_is_topup({"text": m["text"], "merchant": str(x.get("merchant") or ""),
+                                                        "bank_name": m["bank_name"]}):
+                typ = "topup"   # شحن محفظة: ما ينحسب مصروف
             out[m["id"]] = {"id": m["id"], "at": m["at"], "type": typ, "amount": round(amt, 2), "currency": cur,
                             "sar": round(sar if cur != "SAR" else amt, 2), "approx": approx,
                             "merchant": _norm(str(x.get("merchant") or ""))[:40], "card": re.sub(r"\D", "", str(x.get("card") or ""))[-4:],
@@ -7251,7 +7290,7 @@ def _spend_merge_save(uid, d):
                 d["cards"][k].update({x: c[x] for x in ("include", "label") if x in c})
         for k, t in cur["tx"].items():
             if k in d["tx"]:
-                d["tx"][k].update({x: t[x] for x in ("category", "excluded") if x in t})
+                d["tx"][k].update({x: t[x] for x in ("category", "excluded", "cat_user") if x in t})
         save(spend_file(uid), d)
 
 
@@ -7347,7 +7386,13 @@ def spend_subs(d):
         gaps = [(b["at"] - a["at"]) / 86400 for a, b in zip(ts_, ts_[1:]) if near(a["sar"], b["sar"])]
         monthly = [g for g in gaps if 25 <= g <= 35]
         yearly = [g for g in gaps if 350 <= g <= 380]
-        tagged = last["category"] == "اشتراكات"
+        known = bool(KNOWN_SUBS.search(last["merchant"]))
+        tagged = last["category"] == "اشتراكات" and (known or len(ts_) >= 2)
+        # بنزين وبقالة ومطاعم: تتكرر بالصدفة بنفس المبلغ، ما نعتبرها اشتراك إلا لو معروف أو تكرر ٣ مرات
+        if last["category"] in SUB_NOT and not known and len(monthly) < 2:
+            monthly = []
+        if not known and len(ts_) < 2:
+            monthly = yearly = []
         if monthly and now - last["at"] <= 40 * 86400:
             period, days = "month", sum(monthly) / len(monthly)
         elif yearly and now - last["at"] <= 380 * 86400:
@@ -8953,7 +8998,8 @@ def live_items(u):
                     "left": o.get("code") or "", "right": d.get("code") or "", "leftSub": _hm(datetime.datetime.fromtimestamp(dep)),
                     "rightSub": _hm(datetime.datetime.fromtimestamp(arr)) if arr else "",
                     "dep": dep, "arr": arr or 0, "status": status, "tone": tone, "line1": line1, "line2": line2,
-                    "leaveAt": int(b["leave_at"]) if b and b.get("leave_at") else 0, "end": int(end)})
+                    "leaveAt": int(b["leave_at"]) if b and b.get("leave_at") else 0, "end": int(end),
+                    "airline": (re.match(r"\s*([A-Za-z]{2}|[A-Za-z]\d|\d[A-Za-z])", flight) or [None, ""])[1].upper() if flight else ""})
     for b in books:
         st = booking_start(uid, b)
         if st <= 0:
@@ -8983,7 +9029,8 @@ def live_items(u):
             out.append({"id": "s-" + s["key"], "kind": "shipment", "icon": "shippingbox.fill",
                         "title": "شحنة %s" % s.get("vendor", ""), "subtitle": s.get("carrier", ""),
                         "left": "", "right": "", "leftSub": "", "rightSub": "", "dep": 0, "arr": 0,
-                        "status": "خرجت للتوصيل", "tone": "ok", "line1": s.get("tracking", ""), "line2": "",
+                        "status": "خرجت للتوصيل", "tone": "ok", "line1": s.get("tracking", ""),
+                        "line2": "المندوب في الطريق", "step": 2,
                         "leaveAt": 0, "end": int(s.get("updated", now) + 12 * 3600)})
     return out
 
@@ -9016,6 +9063,10 @@ def live_send(u, item, event):
     uid = u["id"]
     state = {k: item[k] for k in ("title", "subtitle", "left", "right", "leftSub", "rightSub", "dep", "arr",
                                     "status", "tone", "line1", "line2", "leaveAt", "icon")}
+    # الشكل الجديد: شعار الشركة ومرحلة الشحنة (التطبيقات القديمة تتجاهلها)
+    for k in ("airline", "step"):
+        if item.get(k) not in (None, ""):
+            state[k] = item[k]
     now = int(time.time())
     if u.get("up"):
         send_unifiedpush(u, item["title"], item["status"], {"live": dict(state, id=item["id"], kind=item["kind"], event=event)})
