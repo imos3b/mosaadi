@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.45.9"
+VERSION = "1.46.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -769,9 +769,9 @@ class Gateway(BaseHTTPRequestHandler):
                 req = json.loads(self.body() or b"{}")
                 res = {}
                 # ملخص الإيميل يقرأ Mail اللي في الماك (حسابات المالك)، ومهام السيرفرات للمالك بس
-                if u.get("role") != "owner" and (req.get("kind") in ("email", "watch", "updates", "disk", "backup") or
+                if u.get("role") != "owner" and (req.get("kind") in ("email", "watch", "updates", "reboot", "disk", "backup") or
                                                  next((t.get("kind") for t in u.get("tasks", []) if t["id"] == req.get("id")), "")
-                                                 in ("email", "watch", "updates", "disk", "backup")):
+                                                 in ("email", "watch", "updates", "reboot", "disk", "backup")):
                     return self.error(403, "هذي المهمة للمالك بس، لأنها تقرأ إيميل الماك أو السيرفرات.")
 
                 def put(x):
@@ -1453,12 +1453,42 @@ class Gateway(BaseHTTPRequestHandler):
                 _save_pending()
             if not pend or pend["uid"] != u["id"] or time.time() - pend["at"] > pend.get("ttl", 900):
                 return self.error(410, "انتهى وقت التأكيد. اطلبها مرة ثانية.")
+            sv = next((x for x in servers if x["id"] == pend["server"]), None)
+            if req.get("remind") and pend.get("kind") == "reboot" and sv:
+                # «ذكّرني الليل»: الأمر يبقى ينتظر، والتذكير يجيك الليل
+                pend["ttl"] = max(pend.get("ttl", 900), int(time.time() - pend["at"]) + 2 * 86400)
+                SERVER_PENDING[str(req.get("id"))] = pend
+                _save_pending()
+                at = reboot_remind_at()
+                due = [x for x in load(REBOOT_REMIND_FILE, []) if x.get("server_id") != sv["id"]]
+                due.append({"uid": u["id"], "server": sv["name"], "server_id": sv["id"], "at": int(at.timestamp())})
+                save(REBOOT_REMIND_FILE, due)
+                return self.reply(200, {"ran": [], "remind_at": int(at.timestamp())})
             if req.get("cancel"):
                 return self.reply(200, {"cancelled": True})
-            sv = next((x for x in servers if x["id"] == pend["server"]), None)
             if not sv:
                 return self.error(404, "السيرفر مو موجود.")
+            if pend.get("kind") == "reboot":
+                # الاتصال ينقطع مع الريبوت: هذا متوقع، والمتابعة بالخلفية
+                out = ssh_run(sv, pend["command"], timeout=20)
+                low = out["output"].lower()
+                if out["ok"] or "closed" in low or "reset" in low or "ما قدرت أوصل" in out["output"] or "طوّل" in out["output"]:
+                    if "password is required" in low or "sudo:" in low:
+                        out = {"ok": False, "output": "sudo يطلب كلمة مرور. أضف للمستخدم %s في sudoers: NOPASSWD: /usr/bin/systemctl reboot"
+                               % sv.get("user", "mosaadi")}
+                    else:
+                        out = {"ok": True, "output": "بدأ الريبوت. بتابعه وأقولك لما يرجع."}
+                        threading.Thread(target=reboot_follow, args=(u["id"], sv, pend), daemon=True).start()
+                due = [x for x in load(REBOOT_REMIND_FILE, []) if x.get("server_id") != sv["id"]]
+                save(REBOOT_REMIND_FILE, due)
+                return self.reply(200, {"ran": [dict(out, server=sv["name"], command=pend["command"], write=True)]})
             out = ssh_run(sv, pend["command"], timeout=300)
+            if out["ok"] and "apt-get" in pend["command"] and reboot_task(u["id"]):
+                # بعد تحديث النظام: لو صار يحتاج ريبوت، يطلع لك زره في «سيرفرات تحتاج ريبوت»
+                chk = ssh_run(sv, "test -f /var/run/reboot-required && echo REQ", timeout=15)
+                if "REQ" in chk["output"]:
+                    out["output"] = (out["output"] + "\n\n⟳ يحتاج ريبوت: افتح «سيرفرات تحتاج ريبوت».")[-4000:]
+                    threading.Thread(target=run_reboot, args=(u["id"], reboot_task(u["id"])), daemon=True).start()
             return self.reply(200, {"ran": [dict(out, server=sv["name"], command=pend["command"], write=True)]})
         sid = re.sub(r"[^0-9a-f]", "", parts[0]) if parts else ""
         sv = next((x for x in servers if x["id"] == sid), None)
@@ -4315,11 +4345,11 @@ def run_task(uid, t):
     text, sources = "", []
     if t.get("kind") == "flight":
         return run_flight(uid, t)
-    if t.get("kind") in ("email", "watch", "updates", "disk", "backup") and (find_user_by_id(uid) or {}).get("role") != "owner":
+    if t.get("kind") in ("email", "watch", "updates", "reboot", "disk", "backup") and (find_user_by_id(uid) or {}).get("role") != "owner":
         return {"text": ""}   # احتياط: ما تشتغل إلا للمالك
     if t.get("kind") == "email":
         return run_email(uid, t)
-    runners = {"updates": run_updates, "disk": run_disk, "backup": run_backup, "readlater": run_readlater}
+    runners = {"updates": run_updates, "reboot": run_reboot, "disk": run_disk, "backup": run_backup, "readlater": run_readlater}
     if t.get("kind") in runners:
         return runners[t["kind"]](uid, t)
     if t.get("kind") == "watch":
@@ -5428,11 +5458,12 @@ def servers_ask(uid, q, model, servers):
 
 
 # ══ الأتمتة: تشخيص السيرفرات، التحديثات، المساحة، النسخ الاحتياطي، اقرأها بعدين، الحجوزات ══
-AUTO_KINDS = ("watch", "updates", "disk", "backup", "readlater")
+AUTO_KINDS = ("watch", "updates", "reboot", "disk", "backup", "readlater")
 AUTO_DEFS = [
     # key, العنوان, للمالك بس, الإعداد الافتراضي
     ("watch", "تشخيص لما يطيح سيرفر", True, {"repeat": "daily", "time": "00:00"}),
     ("updates", "فحص التحديثات", True, {"repeat": "weekly", "days": [5], "time": "10:00"}),
+    ("reboot", "سيرفرات تحتاج ريبوت", True, {"repeat": "daily", "time": "21:00"}),
     ("disk", "تقرير المساحة والأقراص", True, {"repeat": "weekly", "days": [5], "time": "10:00"}),
     ("backup", "التأكد من النسخ الاحتياطي", True, {"repeat": "daily", "time": "08:00"}),
     ("bills", "الفواتير والاشتراكات", True, None),
@@ -5463,10 +5494,12 @@ def _task_done(uid, t, text=None):
     update_user(uid, done)
 
 
-def pending_action(uid, sv, cmd, why, ttl=3 * 24 * 3600):
+def pending_action(uid, sv, cmd, why, ttl=3 * 24 * 3600, kind=""):
     """أمر تغيير جاهز ينتظر «نفّذ» منك (من التشخيص أو التحديثات)."""
     pid = secrets.token_hex(6)
     SERVER_PENDING[pid] = {"uid": uid, "server": sv["id"], "command": cmd, "at": time.time(), "ttl": ttl}
+    if kind:
+        SERVER_PENDING[pid]["kind"] = kind
     _save_pending()
     return {"id": pid, "server": sv["name"], "command": cmd, "why": why}
 
@@ -5795,6 +5828,197 @@ def run_updates(uid, t):
     if found:
         send_push(uid, t.get("title") or "فحص التحديثات", "تحديثات متوفرة في %d سيرفر" % found, {"open": "task", "task": t["id"]})
     return {"text": text}
+
+
+# ── ٢ب. سيرفرات تحتاج ريبوت ──
+# فحص بس: الريبوت نفسه ما يصير إلا بـ «نفّذ» منك، وبعده نتابع السيرفر لين يرجع.
+REBOOT_CMD = "sudo -n systemctl reboot"
+REBOOT_CHECK = (
+    "if [ -f /var/run/reboot-required ]; then echo REQ; "
+    "sort -u /var/run/reboot-required.pkgs 2>/dev/null | head -6 | sed 's/^/PKG /'; "
+    "elif command -v needs-restarting >/dev/null 2>&1; then needs-restarting -r >/dev/null 2>&1 || echo REQ; fi; "
+    "echo \"KRUN $(uname -r)\"; "
+    "ls /boot/vmlinuz-* 2>/dev/null | sed 's#.*/vmlinuz-##' | grep -v rescue | sort -V | tail -1 | sed 's/^/KNEW /'; "
+    "echo \"UP $(cut -d. -f1 /proc/uptime)\"; "
+    "echo \"BOOT $(cat /proc/sys/kernel/random/boot_id 2>/dev/null)\"; "
+    "echo \"CT $(docker ps -q 2>/dev/null | wc -l)\""
+)
+# سيرفر يوقف معه شي في البيت وقت الريبوت
+REBOOT_WARN = (
+    (re.compile(r"pi-?hole|adguard|\bdns\b", re.I), "هذا الـ DNS حق البيت: النت يوقف دقيقة تقريباً وقت الريبوت."),
+    (re.compile(r"wire ?guard|wg-?easy|\bvpn\b|tailscale", re.I), "هذا الـ VPN: لو أنت برا البيت متصل عليه، بينقطع لين يرجع."),
+)
+REBOOT_FOLLOW = {}   # server id → وقت بداية المتابعة (عشان ما نتابعه مرتين)
+
+
+def _reboot_info(out):
+    kv = {}
+    pkgs = []
+    for line in out.splitlines():
+        k, _, v = line.strip().partition(" ")
+        if k == "PKG":
+            pkgs.append(v.strip())
+        elif k in ("REQ", "KRUN", "KNEW", "UP", "BOOT", "CT"):
+            kv[k] = v.strip() or True
+    new_k, run_k = kv.get("KNEW") or "", kv.get("KRUN") or ""
+    kernel = bool(new_k and run_k and new_k != run_k and not run_k.startswith(new_k))
+    try:
+        up = int(kv.get("UP") or 0)
+    except ValueError:
+        up = 0
+    try:
+        ct = int(kv.get("CT") or 0)
+    except ValueError:
+        ct = 0
+    return {"need": bool(kv.get("REQ")) or kernel, "kernel": new_k if kernel else "", "pkgs": pkgs,
+            "up": up, "boot": str(kv.get("BOOT") or ""), "containers": ct}
+
+
+def _days(sec):
+    d = int(sec // 86400)
+    return "من اليوم" if d < 1 else "من يوم" if d == 1 else "من يومين" if d == 2 else "من %d يوم" % d
+
+
+def reboot_items(uid, servers):
+    items, need, lines = [], 0, []
+    for sv in servers:
+        r = ssh_run(sv, REBOOT_CHECK, timeout=30)
+        if not r["ok"] and "UP " not in r["output"]:
+            items.append({"type": "reboot", "title": sv["name"], "sub": "ما قدرت أوصل", "warn": True})
+            lines.append("- %s: ما قدرت أوصل" % sv["name"])
+            continue
+        info = _reboot_info(r["output"])
+        if not info["need"]:
+            items.append({"type": "reboot", "title": sv["name"], "sub": "ما يحتاج", "warn": False})
+            continue
+        need += 1
+        if info["kernel"]:
+            why = "تحديث النواة %s" % (re.match(r"\d+(?:\.\d+)+(?:-\d+)?", info["kernel"]) or [info["kernel"]])[0]
+        elif info["pkgs"]:
+            why = "حزم تحتاجه: " + "، ".join(info["pkgs"][:3]) + ("…" if len(info["pkgs"]) > 3 else "")
+        else:
+            why = "النظام يطلب ريبوت"
+        sub = "%s · شغّال %s" % (why, _days(info["up"]))
+        note = next((w for pat, w in REBOOT_WARN if pat.search(sv["name"] + " " + sv.get("host", ""))), "")
+        act = pending_action(uid, sv, REBOOT_CMD, "ريبوت %s" % sv["name"], kind="reboot")
+        SERVER_PENDING[act["id"]].update(boot=info["boot"], containers=info["containers"], why=why)
+        _save_pending()
+        items.append({"type": "reboot", "title": sv["name"], "sub": sub, "warn": True, "note": note,
+                      "action": act["id"], "command": REBOOT_CMD})
+        lines.append("- **%s**: %s" % (sv["name"], sub))
+    return items, need, lines
+
+
+def run_reboot(uid, t, push=True):
+    servers = load(CONFIG, {}).get("servers", [])
+    if not servers:
+        text = "ما فيه سيرفرات مضافة للبوابة."
+        items, need = [], 0
+    else:
+        items, need, lines = reboot_items(uid, servers)
+        ok = sum(1 for i in items if not i.get("warn"))
+        if need:
+            text = "**%d تحتاج ريبوت**%s\n" % (need, "، و%d سليمة" % ok if ok else "") + "\n".join(lines)
+        else:
+            text = "ما فيه سيرفر يحتاج ريبوت ✓" + ("\n" + "\n".join(lines) if lines else "")
+    _task_runs_add(uid, t, {"at": int(time.time()), "text": text, "sources": [], "items": items,
+                            "head": {"level": "warn" if need else "ok",
+                                     "text": ("%d تحتاج ريبوت" % need) if need else "كلها ما تحتاج ريبوت"}})
+    _task_done(uid, t, text)
+    if push and need:
+        names = [i["title"] for i in items if i.get("action")]
+        send_push(uid, t.get("title") or "سيرفرات تحتاج ريبوت", "، ".join(names[:3]) + (" يحتاج ريبوت" if len(names) == 1 else " تحتاج ريبوت"),
+                  {"open": "task", "task": t["id"]})
+    return {"text": text}
+
+
+def reboot_task(uid):
+    u = find_user_by_id(uid) or {}
+    return next((x for x in u.get("tasks", []) if x.get("kind") == "reboot"), None)
+
+
+def reboot_follow(uid, sv, pend):
+    """بعد «نفّذ»: ننتظره يطفي ويرجع، ونتأكد إن حاوياته اشتغلت، ونقولك."""
+    sid = sv["id"]
+    if time.time() - REBOOT_FOLLOW.get(sid, 0) < 600:
+        return
+    REBOOT_FOLLOW[sid] = start = time.time()
+    try:
+        before_boot, before_ct = pend.get("boot", ""), int(pend.get("containers") or 0)
+        time.sleep(20)
+        back, info = None, None
+        while time.time() - start < 300:
+            r = ssh_run(sv, REBOOT_CHECK, timeout=15)
+            if "BOOT " in r["output"]:
+                info = _reboot_info(r["output"])
+                if info["boot"] and info["boot"] != before_boot:
+                    back = time.time()
+                    break
+            time.sleep(10)
+        t = reboot_task(uid)
+        if not back:
+            text = "⚠️ %s ما رجع بعد 5 دقايق من الريبوت. شيّك عليه." % sv["name"]
+            send_push(uid, "%s ما رجع" % sv["name"], "صار له 5 دقايق من الريبوت وما يرد.", {"open": "task", "task": t["id"]} if t else {"open": "servers"})
+        else:
+            # الحاويات تاخذ وقت تشتغل بعد الإقلاع
+            while before_ct and info["containers"] < before_ct and time.time() - back < 120:
+                time.sleep(10)
+                r = ssh_run(sv, REBOOT_CHECK, timeout=15)
+                if "BOOT " in r["output"]:
+                    info = _reboot_info(r["output"])
+            secs = int(back - start)
+            if before_ct and info["containers"] < before_ct:
+                body = "رجع بعد %d ثانية، بس الحاويات %d من %d شغالة." % (secs, info["containers"], before_ct)
+            elif info["containers"]:
+                body = "رجع بعد %d ثانية، والحاويات الـ %d شغالة." % (secs, info["containers"])
+            else:
+                body = "رجع بعد %d ثانية." % secs
+            if info["need"]:
+                body += " وللحين يطلب ريبوت."
+            text = "✅ %s %s" % (sv["name"], body)
+            send_push(uid, "%s رجع ✓" % sv["name"], body, {"open": "task", "task": t["id"]} if t else {"open": "servers"})
+        if t:
+            run_reboot(uid, t, push=False)   # النتيجة الجديدة للكل
+            _task_runs_add(uid, t, {"at": int(time.time()), "text": text, "sources": []}, keep=30)
+    except Exception as e:
+        sys.stderr.write("reboot follow: %s\n" % e)
+    finally:
+        REBOOT_FOLLOW.pop(sid, None)
+
+
+REBOOT_REMIND_FILE = os.path.join(HOME, "reboot-remind.json")
+
+
+def reboot_remind_at():
+    """«ذكّرني الليل»: الساعة 11 الليل، ولو فاتت بعد 3 ساعات."""
+    dt = datetime.datetime.now()
+    at = dt.replace(hour=23, minute=0, second=0, microsecond=0)
+    if at <= dt + datetime.timedelta(minutes=30):
+        at = dt + datetime.timedelta(hours=3)
+    return at
+
+
+def reboot_remind_worker():
+    while True:
+        time.sleep(60)
+        try:
+            due = load(REBOOT_REMIND_FILE, [])
+            if not due:
+                continue
+            now = time.time()
+            keep = []
+            for x in due:
+                if x.get("at", 0) > now:
+                    keep.append(x)
+                    continue
+                t = reboot_task(x["uid"])
+                if t:
+                    run_reboot(x["uid"], t, push=False)
+                send_push(x["uid"], "تذكير: ريبوت %s" % x.get("server", ""), "قلت لي أذكّرك الليل. افتحها وأكّد بـ «نفّذ».",
+                          {"open": "task", "task": t["id"]} if t else {"open": "servers"})
+            save(REBOOT_REMIND_FILE, keep)
+        except Exception as e:
+            sys.stderr.write("reboot remind: %s\n" % e)
 
 
 # ── ٣. تقرير المساحة والأقراص ──
@@ -10351,6 +10575,7 @@ def main():
         threading.Thread(target=task_worker, daemon=True).start()
         _load_pending()
         threading.Thread(target=kuma_watcher, daemon=True).start()
+        threading.Thread(target=reboot_remind_worker, daemon=True).start()
         threading.Thread(target=booking_worker, daemon=True).start()
         threading.Thread(target=email_quick_worker, daemon=True).start()
         threading.Thread(target=live_worker, daemon=True).start()
