@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.45.8"
+VERSION = "1.45.9"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -7121,27 +7121,35 @@ def spend_ingest(uid, msgs, src, parsed=None):
             if tx["card"]:
                 d["cards"].setdefault("%s-%s" % (tx["bank"], tx["card"]),
                                       {"bank": tx["bank"], "bank_name": tx["bank_name"], "card": tx["card"], "include": True, "src": src})
+        if src != "paste":
+            for tx in added:
+                _spend_tx_push(uid, d, tx, time.time())
         _spend_merge_save(uid, d)
-    if src == "paste":
-        return
-    d = spend_load(uid)
-    for tx in added:
-        if not spend_counted(d, tx) or now - tx["at"] > 6 * 3600:
-            continue   # القديمة (أول مرة) بدون إشعارات
-        big = st["big"] and tx["sar"] >= st["big"]
-        if st.get("each", True) or big:
-            s = spend_summary(d)
-            left = (" · باقي من حد الشهر %s ريال" % _money(max(st["budget"] - s["total"], 0))) if st["budget"] else ""
-            amt = ("{:,.2f}" if tx["sar"] != int(tx["sar"]) else "{:,.0f}").format(tx["sar"])
-            send_push(uid, ("عملية بـ %s ريال" if big else "%s ريال") % amt,
-                      "%s · %s%s%s" % (tx["merchant"] or tx["bank_name"], tx["category"],
-                                       (" · %s %s" % (_money(tx["amount"]), tx["currency"])) if tx["currency"] != "SAR" else "", left),
-                      {"open": "spend"})
-        if st["subs"] and tx["category"] == "اشتراكات" and tx["merchant"]:
-            old = [y for y in d["tx"].values() if y["id"] != tx["id"] and y["merchant"] == tx["merchant"]
-                   and tx["at"] - 70 * 86400 < y["at"] < tx["at"]]
-            if not old:
-                send_push(uid, "اشتراك جديد", "%s بـ %s ريال كل شهر" % (tx["merchant"], _money(tx["sar"])), {"open": "spend"})
+
+
+def _spend_tx_push(uid, d, tx, now):
+    """إشعار العملية الجديدة، من أي طريق وصلت أول (الجوال أو رسايل الماك أو الإيميل)، ومرة وحدة بس."""
+    st = d["settings"]
+    key = "tx-" + tx["id"]
+    if key in d["sent"] or not spend_counted(d, tx) or now - tx["at"] > 6 * 3600:
+        return   # القديمة (أول مرة) بدون إشعارات
+    d["sent"][key] = int(now)
+    big = st["big"] and tx["sar"] >= st["big"]
+    if st.get("each", True) or big:
+        s = spend_summary(d)
+        left = (" · باقي من حد الشهر %s ريال" % _money(max(st["budget"] - s["total"], 0))) if st["budget"] else ""
+        amt = ("{:,.2f}" if tx["sar"] != int(tx["sar"]) else "{:,.0f}").format(tx["sar"])
+        send_push(uid, ("عملية بـ %s ريال" if big else "%s ريال") % amt,
+                  "%s · %s%s%s" % (tx["merchant"] or tx["bank_name"], tx["category"],
+                                   (" · %s %s" % (_money(tx["amount"]), tx["currency"])) if tx["currency"] != "SAR" else "", left),
+                  {"open": "spend"})
+    if st["subs"] and tx["category"] == "اشتراكات" and tx["merchant"]:
+        old = [y for y in d["tx"].values() if y["id"] != tx["id"] and y["merchant"] == tx["merchant"]
+               and tx["at"] - 70 * 86400 < y["at"] < tx["at"]]
+        if not old:
+            send_push(uid, "اشتراك جديد", "%s بـ %s ريال كل شهر" % (tx["merchant"], _money(tx["sar"])), {"open": "spend"})
+        elif tx["sar"] > max(y["sar"] for y in old) + 0.5:
+            send_push(uid, "اشتراك زاد سعره", "%s صار %s ريال" % (tx["merchant"], _money(tx["sar"])), {"open": "spend"})
 
 
 def spend_tick(uid, force=False):
@@ -7223,18 +7231,7 @@ def _spend_tick(uid, force):
     # التنبيهات (مو أول مرة، عشان ما تجيك عشرات)
     if not first:
         for tx in added:
-            if not spend_counted(d, tx):
-                continue
-            if st["big"] and tx["sar"] >= st["big"] and now - tx["at"] < 6 * 3600:
-                send_push(uid, "عملية بـ %s ريال" % _money(tx["sar"]), "%s · %s" % (tx["merchant"] or tx["bank_name"], tx["bank_name"]),
-                          {"open": "spend"})
-            if st["subs"] and tx["category"] == "اشتراكات" and tx["merchant"]:
-                old = [y for y in d["tx"].values() if y["id"] != tx["id"] and y["merchant"] == tx["merchant"]
-                       and tx["at"] - 70 * 86400 < y["at"] < tx["at"]]
-                if not old:
-                    send_push(uid, "اشتراك جديد", "%s بـ %s ريال" % (tx["merchant"], _money(tx["sar"])), {"open": "spend"})
-                elif tx["sar"] > max(y["sar"] for y in old) + 0.5:
-                    send_push(uid, "اشتراك زاد سعره", "%s صار %s ريال" % (tx["merchant"], _money(tx["sar"])), {"open": "spend"})
+            _spend_tx_push(uid, d, tx, now)   # كان يرسل للكبيرة بس، فلو رسالة الماك سبقت الجوال ما يجيك شي
         s = spend_summary(d)
         mk = s["month"]
         if st["budget"]:
@@ -7291,6 +7288,14 @@ def _spend_merge_save(uid, d):
         for k, t in cur["tx"].items():
             if k in d["tx"]:
                 d["tx"][k].update({x: t[x] for x in ("category", "excluded", "cat_user") if x in t})
+            elif t.get("at", 0) >= time.time() - 400 * 86400 and not _dupe(t, d["tx"]):
+                d["tx"][k] = t   # انضافت من الجوال وهذا يقرأ: لا تضيع
+        for k, c in cur["cards"].items():
+            d["cards"].setdefault(k, c)
+        d.setdefault("sent", {}).update({k: v for k, v in cur.get("sent", {}).items() if k not in d["sent"]})
+        d["seen_phone"] = list(dict.fromkeys(cur.get("seen_phone", []) + d.get("seen_phone", [])))[-5000:]
+        if cur.get("status"):
+            d["status"] = {**cur["status"], **d.get("status", {})}
         save(spend_file(uid), d)
 
 
