@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.46.0"
+VERSION = "1.46.1"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -10689,8 +10689,9 @@ def main():
             days = int(arg)
             user = {
                 "id": secrets.token_hex(4), "name": "Apple Review", "role": "member", "review": True,
-                "token_hash": "", "perms": {p: p == "chat" for p in PERMS}, "models": ["*"],
-                "disabled": False, "created": now(), "last_used": 0, "paired": False, "claude_limit": 0,
+                # Claude مسموح بحد صغير: المراجع يجرّب شاشة الموافقة وبعدها يرسل (كان يطلع له «مو مسموح لك»)
+                "token_hash": "", "perms": {p: p in ("chat", "claude", "choose_model") for p in PERMS}, "models": ["*"],
+                "disabled": False, "created": now(), "last_used": 0, "paired": False, "claude_limit": 30,
             }
             data["users"].append(user)
             save(USERS, data)
@@ -10699,6 +10700,9 @@ def main():
                                    "expires": now() + days * 86400, "reusable": True})
             save(PAIR, pairs)
         print("\n  رمز المراجعة (يتكرر، يصلح %d يوم):\n\n      %s\n" % (days, code))
+        if not shared_claude_key():
+            print("  ⚠️ ما فيه مفتاح Claude مشترك في البوابة: المراجع بيطلع له خطأ لو اختار Claude.")
+            print("     أضف المفتاح من التطبيق: الإعدادات ← العائلة ← مفتاح Claude.\n")
         print("  حطه في Review Notes مع عنوان البوابة. بعد الموافقة: python3 gateway.py review off\n")
 
     elif cmd == "pair":
