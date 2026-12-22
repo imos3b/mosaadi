@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.46.2"
+VERSION = "1.46.3"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -9329,6 +9329,9 @@ def live_send(u, item, event):
     now = int(time.time())
     if u.get("up"):
         send_unifiedpush(u, item["title"], item["status"], {"live": dict(state, id=item["id"], kind=item["kind"], event=event)})
+        LIVE_UP_AT[(uid, item["id"])] = now
+    if event == "refresh":
+        return   # تذكير للأندرويد بس: الآيفون يحتفظ بالحالة لحاله
     tokens = u.get("live_tokens", {})
     aps = {"timestamp": now, "event": event, "content-state": state}
     if event == "end":
@@ -9340,6 +9343,9 @@ def live_send(u, item, event):
             _live_apns(u, t, {"aps": aps})
     elif tokens.get(item["id"]):
         _live_apns(u, tokens[item["id"]], {"aps": aps})
+
+
+LIVE_UP_AT = {}   # (user, live id) → آخر مرة أرسلنا الحالة للأندرويد
 
 
 def live_tick(u):
@@ -9356,6 +9362,9 @@ def live_tick(u):
         elif sent[lid] != key:
             live_send(u, it, "update")
             LIVE_SENT[(uid, lid)] = key
+        elif u.get("up") and time.time() - LIVE_UP_AT.get((uid, lid), 0) > 30 * 60:
+            # الأندرويد: لو فاته إشعار (الجوال طافي، أو الإشعار انشال) يرجع يطلع، بدون صوت
+            live_send(u, it, "refresh")
     for lid in set(sent) - set(items):
         last = json.loads(sent[lid])
         live_send(u, dict(last, id=lid), "end")
