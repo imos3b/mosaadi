@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.46.1"
+VERSION = "1.46.2"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -6879,6 +6879,10 @@ def spend_load(uid):
     for k in [k for k, t in d["tx"].items() if spend_is_promo(t.get("text", "") + " " + t.get("subject", ""))]:
         d["tx"].pop(k, None)
     for t in d["tx"].values():
+        # عملة أجنبية انحسبت ريال (USD 23 صارت 23 ريال)
+        fx = spend_fx_pair(t.get("text", ""))
+        if fx and (t.get("currency") != fx[0] or abs(t.get("sar", 0) - fx[2]) > 0.01):
+            t["currency"], t["amount"], t["sar"], t["approx"] = fx[0], round(fx[1], 2), round(fx[2], 2), False
         # شحن محفظة انحسب مصروف قبل
         if t.get("type") in SPEND_COUNTED and spend_is_topup(t):
             t["type"] = "topup"
@@ -7017,7 +7021,7 @@ def _num(s):
 
 CAT_HINTS = [
     ("مطاعم وتوصيل", r"jahez|جاهز|hunger|هنقر|mrsool|مرسول|toyou|keeta|كيتا|careem|starbucks|ستاربكس|mcdonald|kfc|albaik|البيك|"
-                     r"مطعم|كافي|cafe|coffee|restaurant|pizza|burger|shawarma|شاورما|dunkin|tims|half million|barn"),
+                     r"مطعم|كافي|cafe|coffee|restaurant|pizza|burger|shawarma|شاورما|dunkin|tims|tim ?horton|\bcoff\b|half million|barn"),
     ("بقالة", r"panda|بنده|danube|الدانوب|tamimi|التميمي|othaim|العثيم|lulu|لولو|carrefour|كارفور|nesto|farm|المزرعة|سوبر ?ماركت|supermarket|ninja|نينجا|nana|نعناع"),
     ("بنزين", r"aldrees|الدريس|sasco|ساسكو|naft|نفط|petromin|بترومين|محطة|fuel|gas station|بنزين"),
     ("اشتراكات", r"netflix|نتفلكس|shahid|شاهد|spotify|apple\.com|icloud|youtube|osn|anghami|أنغامي|starz|chatgpt|openai|anthropic|claude|"
@@ -7039,6 +7043,24 @@ def cat_hint(merchant, text=""):
             if re.search(pat, text or "", re.I):
                 return cat
     return "ثاني"
+
+
+_FXCODES = r"USD|EUR|GBP|AED|KWD|BHD|QAR|OMR|EGP|JOD|TRY|INR|CNY|JPY"
+_FXPAIR = re.compile(r"\b(" + _FXCODES + r")\s*([\d,]+(?:\.\d+)?)\s*\(\s*(?:SAR|ر\.?س|ريال)\s*([\d,]+(?:\.\d+)?)\s*\)"
+                     r"|([\d,]+(?:\.\d+)?)\s*(" + _FXCODES + r")\s*\(\s*([\d,]+(?:\.\d+)?)\s*(?:SAR|ر\.?س|ريال)\s*\)", re.I)
+
+
+def spend_fx_pair(text):
+    """«مبلغ: USD 23.00 (SAR 86.30)»: العملة الأصلية والمبلغ بالريال من نفس الرسالة (أدق من أي تحويل)."""
+    m = _FXPAIR.search(text or "")
+    if not m:
+        return None
+    if m.group(1):
+        cur, amt, sar = m.group(1), m.group(2), m.group(3)
+    else:
+        amt, cur, sar = m.group(4), m.group(5), m.group(6)
+    amt, sar = _num(amt), _num(sar)
+    return (cur.upper(), amt, sar) if amt > 0 and sar > 0 else None
 
 
 def spend_guess(m):
@@ -7172,6 +7194,9 @@ def spend_parse(msgs, model):
             cur = str(x.get("currency") or "SAR").upper()[:3]
             sar = _num(x.get("amount_sar")) if x.get("amount_sar") not in (None, "") else 0
             approx = False
+            fx = spend_fx_pair(m["text"])
+            if fx:
+                cur, amt, sar = fx   # الرسالة فيها المبلغين: نصدّقها مو الموديل
             if cur != "SAR" and not sar:
                 sar, approx = round(amt * FX.get(cur, 1.0), 2), True
             cat = x.get("category") if x.get("category") in SPEND_CATS else "ثاني"
@@ -7616,12 +7641,17 @@ def spend_subs(d):
         monthly = [g for g in gaps if 25 <= g <= 35]
         yearly = [g for g in gaps if 350 <= g <= 380]
         known = bool(KNOWN_SUBS.search(last["merchant"]))
-        tagged = last["category"] == "اشتراكات" and (known or len(ts_) >= 2)
-        # بنزين وبقالة ومطاعم: تتكرر بالصدفة بنفس المبلغ، ما نعتبرها اشتراك إلا لو معروف أو تكرر ٣ مرات
-        if last["category"] in SUB_NOT and not known and len(monthly) < 2:
-            monthly = []
-        if not known and len(ts_) < 2:
-            monthly = yearly = []
+        mine = any(t.get("cat_user") and t["category"] == "اشتراكات" for t in ts_)   # أنت صنّفته اشتراك
+        tagged = last["category"] == "اشتراكات" and (known or mine)
+        if not known and not mine:
+            # محل عادي (قهوة، مغسلة…) يتكرر بالصدفة: ما يصير اشتراك إلا لو ٣ مرات وأكثر بنفس المبلغ تقريباً وبنفس يوم الشهر
+            same = [t for t in ts_ if abs(t["sar"] - last["sar"]) <= max(0.5, 0.02 * last["sar"])]
+            mdays = [time.localtime(t["at"]).tm_mday for t in same]
+            steady = len(same) >= 3 and max(mdays) - min(mdays) <= 4
+            if last["category"] in SUB_NOT or not steady or len(monthly) < 2:
+                monthly = []
+            if not steady:
+                yearly = []
         if monthly and now - last["at"] <= 40 * 86400:
             period, days = "month", sum(monthly) / len(monthly)
         elif yearly and now - last["at"] <= 380 * 86400:
