@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.47.3"
+VERSION = "1.47.4"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -4972,6 +4972,34 @@ def ship_awb(text):
         if len(n) > len(best):
             best = n
     return best
+
+
+def _ship_vendor(x):
+    v = re.sub(r"\.(com|sa|ae|net)$", "", (x.get("vendor") or "").strip().lower())
+    return re.sub(r"\s+", " ", v)
+
+
+def ships_public(ships, now=None):
+    """قائمة الشحنات في التطبيق: بدون اللي وصلت من أكثر من ٣ أيام، وبدون «تم الطلب» لو نفس المتجر عنده شحنة
+    انشحنت (نفسها)، وبدون شحنة فاضية (لا حالة ولا رقم) عمرها أكثر من يومين. الملف نفسه ما يتغير."""
+    now = now or int(time.time())
+    def when(x):
+        return int(_num(x.get("updated")) or _num(x.get("msg_at")) or _num(x.get("created")) or 0)
+    out = []
+    for x in ships:
+        st = ship_status(x.get("status", ""))
+        if (x.get("delivered") or st == "وصلت") and now - (int(_num(x.get("delivered")) or 0) or when(x)) > 3 * 86400:
+            continue
+        if not st and not x.get("tracking") and now - when(x) > 2 * 86400:
+            continue
+        out.append(x)
+    moving = {_ship_vendor(x) for x in out if _ship_vendor(x) and (x.get("tracking") or x.get("carrier"))
+              and ship_status(x.get("status", "")) not in ("", "تم الطلب")}
+    out = [x for x in out if not (_ship_vendor(x) in moving and not x.get("tracking") and not x.get("carrier")
+                                  and ship_status(x.get("status", "")) in ("", "تم الطلب"))]
+    # الماشية فوق (الأحدث أول)، واللي وصلت تحت
+    out.sort(key=lambda x: (bool(x.get("delivered") or ship_status(x.get("status", "")) == "وصلت"), -when(x)))
+    return out
 
 
 def ship_close_twin(ships, rec, now):
@@ -10349,7 +10377,7 @@ def auto_listing(u):
     trip_books = [booking_public(u["id"], b) for b in raw_books if b["id"] in in_trips]
     books = [booking_public(u["id"], b) for b in single]
     books.sort(key=lambda b: b.get("start_ts") or 0)
-    ships = [s for s in load(_mem_file(u["id"], "shipments"), [])]
+    ships = ships_public(load(_mem_file(u["id"], "shipments"), []))
     cfg = load(CONFIG, {})
     return {"live": not u.get("live_off"), "items": items, "trips": trips, "trip_bookings": trip_books, "bookings": books, "shipments": ships, "home": bool(u.get("home")),
             "maps": bool(cfg.get("google_maps_key")), "tracking": bool(cfg.get("track17_key")),
