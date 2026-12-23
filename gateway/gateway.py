@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.46.3"
+VERSION = "1.46.4"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -4870,6 +4870,19 @@ def ship_awb(text):
     return best
 
 
+def ship_close_twin(ships, rec, now):
+    """وصلت شحنة من متجر، والرسالة جت برقم ثاني (رقم الطلب بدل رقم التتبع): لو فيه شحنة وحدة بس من نفس المتجر
+    «خرجت للتوصيل»، هي نفسها، نقفلها عشان الحالة الحية تنشال. لو فيه أكثر من وحدة ما نخمّن."""
+    v = (rec.get("vendor") or "").strip().lower()
+    if not v:
+        return
+    twins = [x for x in ships if x is not rec and not x.get("delivered")
+             and (x.get("vendor") or "").strip().lower() == v
+             and ship_status(x.get("status", "")) == "خرجت للتوصيل" and now - x.get("updated", 0) < 2 * 86400]
+    if len(twins) == 1:
+        twins[0].update(status="وصلت", delivered=now, updated=now)
+
+
 def ship_sms(uid, items):
     """items: [{"text","sender","at"}] من الجوال. يرجع الجديد (للتنبيه)."""
     path = _mem_file(uid, "shipments")
@@ -4929,6 +4942,7 @@ def ship_sms(uid, items):
             news.append("📦 شحنة %s: %s" % (rec.get("vendor") or rec.get("carrier") or "", status))
         if status == "وصلت":
             rec["delivered"] = now
+            ship_close_twin(ships, rec, now)
         rec["updated"] = now
         rec["sms_at"] = now
         rec["msg_at"] = max(at, rec.get("msg_at", 0))
@@ -6788,6 +6802,7 @@ def email_extras(uid, t, emails, model, force=False):
                        eta=str(x.get("eta", ""))[:10] or old.get("eta", ""), carrier=carrier or old.get("carrier", ""))
             if status == "وصلت":
                 old["delivered"] = int(time.time())
+                ship_close_twin(ships, old, int(time.time()))
             title = "شحنة %s%s" % (vendor or "", (" · " + carrier) if carrier else "")
             if changed:
                 lines.append("- 📦 %s: %s" % (title, status))
