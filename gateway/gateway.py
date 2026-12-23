@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.47.1"
+VERSION = "1.47.2"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -6721,8 +6721,8 @@ def places_markdown(ps, q):
     return "\n".join(rows)
 
 
-PLACES_CUE = re.compile(r"(قهو|كوفي|كافي|مقهى|مقاهي|مطعم|مطاعم|عشا|غدا|فطور|برجر|بيتزا|شاورما|سوشي|حلا|آيسكريم|مخبز|coffee|cafe|restaurant)", re.I)
-NEAR_CUE = re.compile(r"(قريب|جنبي|حولي|حولين|بالقرب|near|nearby|close)", re.I)
+PLACES_CUE = re.compile(r"(قهو|كوفي|كافي|مقهى|مقاهي|مطعم|مطاعم|عشا|غدا|فطور|برجر|بيتزا|شاورما|سوشي|حلا|حلى|حلويات|كيك|تشيز|تشسز|دونات|كرواسون|مخبز|آيسكريم|ايسكريم|بوظة|مندي|كبسة|بخاري|مشويات|ستيك|بوفيه|لاتيه|ماتشا|coffee|cafe|café|restaurant|bakery|dessert)", re.I)
+NEAR_CUE = re.compile(r"(قريب|جنبي|حولي|حولين|بالقرب|near|nearby|close|وين|فين|افضل|أفضل|احسن|أحسن|اقترح|مقترح|ترشح|رشح|دور|دوّر|ابحث|best|where|recommend)", re.I)
 
 
 def places_wanted(text):
