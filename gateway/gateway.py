@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.47.2"
+VERSION = "1.47.3"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -6656,8 +6656,11 @@ def places_near(q, lat, lng, radius=3000, open_now=False):
         "Content-Type": "application/json", "X-Goog-Api-Key": key,
         "X-Goog-FieldMask": "places.id,places.displayName,places.rating,places.userRatingCount,places.location,places.shortFormattedAddress,"
                             "places.currentOpeningHours.openNow,places.priceLevel,places.googleMapsUri,places.primaryTypeDisplayName"})
-    with urllib.request.urlopen(req, timeout=15) as r:
-        j = json.loads(r.read())
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            j = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        raise ValueError(google_error_text(e, "Places API (New)"))
     out = []
     for p in j.get("places", []):
         loc = p.get("location") or {}
@@ -6684,6 +6687,31 @@ def places_near(q, lat, lng, radius=3000, open_now=False):
             [("destination", "%s,%s" % (p["lat"], p["lng"])), ("travelmode", "driving")]
             + ([("destination_place_id", p["pid"])] if p["pid"] else [])))
     return out
+
+
+def google_error_text(e, api):
+    """يحوّل خطأ Google لجملة تقول وش تسوي بالضبط."""
+    try:
+        err = json.loads(e.read() or b"{}").get("error") or {}
+    except Exception:
+        err = {}
+    msg = err.get("message", "")
+    reasons = " ".join(str(d.get("reason", "")) for d in err.get("details") or [] if isinstance(d, dict))
+    sys.stderr.write("google %s %s: %s %s\n" % (api, e.code, reasons, msg[:300]))
+    if "SERVICE_DISABLED" in reasons or "has not been used" in msg or "is disabled" in msg:
+        return ("خدمة %s مو مفعّلة في Google Cloud. افتح console.cloud.google.com ← نفس مشروع مفتاح الخرائط ← "
+                "APIs & Services ← Library ← دوّر «%s» ← Enable. وبعدها جرّب بعد دقيقتين." % (api, api))
+    if "API_KEY_SERVICE_BLOCKED" in reasons or "are blocked" in msg:
+        return ("مفتاح Google ممنوع من %s. في console.cloud.google.com ← APIs & Services ← Credentials ← المفتاح ← "
+                "API restrictions، أضف «%s» واحفظ." % (api, api))
+    if "API_KEY_INVALID" in reasons or "API key not valid" in msg:
+        return "مفتاح Google Maps في البوابة غلط. حطه من جديد من الإعدادات ← السفر."
+    if "IP" in msg or "referer" in msg.lower() or "API_KEY_IP_ADDRESS_BLOCKED" in reasons or "ANDROID" in reasons or "IOS" in reasons:
+        return ("مفتاح Google مقيّد بتطبيق أو IP أو موقع. في Credentials ← المفتاح ← Application restrictions، "
+                "خلّها None أو ضيف IP البيت.")
+    if "BILLING" in reasons or "billing" in msg.lower():
+        return "مشروع Google Cloud ما فيه حساب دفع (Billing). فعّله من console.cloud.google.com ← Billing."
+    return "Google رد بخطأ (%s)%s" % (e.code, (": " + msg[:160]) if msg else ".")
 
 
 def places_eta(key, lat, lng, ps):
