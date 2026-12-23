@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.46.4"
+VERSION = "1.46.6"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -6894,6 +6894,16 @@ def spend_load(uid):
     for k in [k for k, t in d["tx"].items() if spend_is_promo(t.get("text", "") + " " + t.get("subject", ""))]:
         d["tx"].pop(k, None)
     for t in d["tx"].values():
+        # PayPal بفاصلة عشرية: «$45,86» انقرت 4586 دولار
+        if t.get("bank") == "paypal" and t.get("currency") != "SAR" and t.get("approx"):
+            ps = spend_paypal_sar(t.get("text", ""))
+            mt = re.search(r"Total\s*:?\s*\$?\s*(\d[\d.,]*)", t.get("text", ""), re.I)
+            if mt and _num(mt.group(1)):
+                t["amount"] = round(_num(mt.group(1)), 2)
+            if ps:
+                t["sar"], t["approx"] = round(ps, 2), False
+            elif mt:
+                t["sar"] = round(t["amount"] * FX.get(t.get("currency", "USD"), 1.0), 2)
         # عملة أجنبية انحسبت ريال (USD 23 صارت 23 ريال)
         fx = spend_fx_pair(t.get("text", ""))
         if fx and (t.get("currency") != fx[0] or abs(t.get("sar", 0) - fx[2]) > 0.01):
@@ -6904,6 +6914,7 @@ def spend_load(uid):
         # «اشتراكات» على شي مو اشتراك (وأنت ما صنّفته بنفسك)
         if t.get("category") == "اشتراكات" and not t.get("cat_user") and not KNOWN_SUBS.search(t.get("merchant", "")):
             t["category"] = cat_hint(t.get("merchant", ""), t.get("text", ""))
+    spend_paypal_twins(d)   # PayPal + خصم البنك = عملية وحدة
     d.setdefault("cards", {})
     d.setdefault("sms_row", 0)
     d.setdefault("mail_at", 0)
@@ -7028,10 +7039,23 @@ BUY_RE = re.compile(r"(شراء|purchase|POS|مدى|mada|apple pay|online|إنت
 
 
 def _num(s):
+    """«1,234.50» و«45,86» (فاصلة عشرية زي إيصالات PayPal بالأوروبي) و«1.234,50»."""
+    t = re.sub(r"[^\d.,]", "", str(s))
+    if "," in t and "." in t:
+        t = t.replace(".", "").replace(",", ".") if t.rfind(",") > t.rfind(".") else t.replace(",", "")
+    elif "," in t:
+        t = t.replace(",", ".") if re.fullmatch(r"\d+,\d{1,2}", t) else t.replace(",", "")
     try:
-        return float(re.sub(r"[^\d.]", "", str(s).replace(",", "")) or 0)
+        return float(t or 0)
     except ValueError:
         return 0.0
+
+
+def spend_paypal_sar(text):
+    """إيصال PayPal: «Funding Sources Used … Visa-5423  179,24 SAR» = اللي انخصم فعلاً بالريال (مو سطر سعر التحويل «1 SAR =»)."""
+    vals = [_num(m.group(1)) for m in re.finditer(r"(\d[\d.,]*)\s*(?:SAR|ر\.?س)\b(?!\s*=)", text or "", re.I)]
+    vals = [v for v in vals if v > 1]
+    return max(vals) if vals else 0.0
 
 
 CAT_HINTS = [
@@ -7212,6 +7236,12 @@ def spend_parse(msgs, model):
             fx = spend_fx_pair(m["text"])
             if fx:
                 cur, amt, sar = fx   # الرسالة فيها المبلغين: نصدّقها مو الموديل
+            if m.get("bank") == "paypal" and cur != "SAR":
+                mt = re.search(r"\bTotal\s*:?\s*\$?\s*(\d[\d.,]*)", m["text"], re.I)
+                if mt and _num(mt.group(1)):
+                    amt = _num(mt.group(1))   # الإجمالي مع الضريبة، مو أول رقم (Subtotal)
+                if spend_paypal_sar(m["text"]):
+                    sar = spend_paypal_sar(m["text"])
             if cur != "SAR" and not sar:
                 sar, approx = round(amt * FX.get(cur, 1.0), 2), True
             cat = x.get("category") if x.get("category") in SPEND_CATS else "ثاني"
@@ -7395,6 +7425,10 @@ def _spend_tx_push(uid, d, tx, now):
     """إشعار العملية الجديدة، من أي طريق وصلت أول (الجوال أو رسايل الماك أو الإيميل)، ومرة وحدة بس."""
     st = d["settings"]
     key = "tx-" + tx["id"]
+    spend_paypal_twins(d)
+    if tx.get("sar_from_bank"):
+        d["sent"][key] = int(now)   # نفس عملية البنك اللي جاك إشعارها
+        return
     if key in d["sent"] or not spend_counted(d, tx) or now - tx["at"] > 6 * 3600:
         return   # القديمة (أول مرة) بدون إشعارات
     d["sent"][key] = int(now)
@@ -7566,6 +7600,40 @@ def _spend_merge_save(uid, d):
 def _money(v):
     v = float(v or 0)
     return ("{:,.0f}" if v >= 100 or v == int(v) else "{:,.2f}").format(v)
+
+
+PAYPAL_CHARGE = re.compile(r"paypal|^\s*pp\s*\*|^\s*pp(?=[a-z]{3,})", re.I)
+
+
+def spend_paypal_twins(d):
+    """شراء بـ PayPal يجي مرتين: إيصال PayPal (فيه اسم المتجر) وخصم البنك (اسمه PAYPAL أو PP…، وفيه المبلغ الحقيقي بالريال).
+    نخلي وحدة: اسم المتجر من PayPal والمبلغ من البنك، ونطفي عملية البنك. يرجع True لو غيّر شي."""
+    pp = [t for t in d["tx"].values() if t.get("bank") == "paypal" and not t.get("excluded")
+          and t.get("type") in SPEND_COUNTED]
+    if not pp:
+        return False
+    changed = False
+    for t in pp:
+        best = None
+        for b in d["tx"].values():
+            if b is t or b.get("bank") == "paypal" or b.get("excluded") or b.get("type") not in SPEND_COUNTED:
+                continue
+            gap = abs(b["at"] - t["at"])
+            if gap > 30 * 60:
+                continue
+            near = abs(b["sar"] - t["sar"]) <= max(1.0, 0.04 * max(b["sar"], t["sar"]))
+            looks = bool(PAYPAL_CHARGE.search(b.get("merchant") or "") or PAYPAL_CHARGE.search(b.get("text") or ""))
+            # نفس الوقت تقريباً، وخصم البنك باسم PayPal، أو المبلغين متقاربين
+            if (looks and gap <= 15 * 60) or near:
+                if not best or gap < abs(best["at"] - t["at"]):
+                    best = b
+        if best:
+            if best.get("currency") == "SAR" or not t.get("sar_from_bank"):
+                # المبلغ اللي انخصم فعلاً من البنك أصدق من تقدير PayPal
+                t["sar"], t["approx"], t["sar_from_bank"] = best["sar"], False, True
+            best["excluded"], best["dupe_of"] = True, t["id"]
+            changed = True
+    return changed
 
 
 def spend_counted(d, tx):
