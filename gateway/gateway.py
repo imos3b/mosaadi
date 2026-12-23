@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.46.6"
+VERSION = "1.47.1"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -464,6 +464,8 @@ class Gateway(BaseHTTPRequestHandler):
                 return self.checkin_api(u, method, path)
             if path == "/gateway/eta" and method == "POST":
                 return self.eta_api(u)
+            if path.startswith("/gateway/assist/"):
+                return self.assist_api(u, method, path)
             if path == "/gateway/me/home" and method == "POST":
                 req = json.loads(self.body() or b"{}")
                 try:
@@ -995,7 +997,7 @@ class Gateway(BaseHTTPRequestHandler):
                 d = spend_load(uid)
                 st = d["settings"]
                 if act == "settings":
-                    for k in ("enabled", "sms", "mail", "subs", "weekly", "each", "renew"):
+                    for k in ("enabled", "sms", "mail", "subs", "weekly", "each", "renew", "alert_dupe", "alert_fx"):
                         if k in req:
                             st[k] = bool(req[k])
                     for k in ("budget", "big"):
@@ -1138,6 +1140,108 @@ class Gateway(BaseHTTPRequestHandler):
             save(TRAVEL_FILE, d)
         return self.reply(200, dict(travel_public(d), flights=travel_flights(u["id"]), jobs=checkin_recent(),
                                     ready=os.path.exists(BROWSER_PY), has_key=bool(u.get("claude_key") or shared_claude_key())))
+
+    def assist_api(self, u, method, path):
+        """المساعد الخاص: الأماكن القريبة، المواعيد المهمة، التقاط سريع، الفواتير، البحث، القوائم، الرحلات."""
+        uid, owner = u["id"], u["role"] == "owner"
+        req = json.loads(self.body() or b"{}") if method == "POST" else {}
+        sub = path[len("/gateway/assist/"):].strip("/")
+        try:
+            if sub == "places" and method == "POST":
+                if not (owner or load(CONFIG, {}).get("places_family", True)):
+                    return self.error(403, "الأماكن القريبة للمالك بس.")
+                lat, lng = float(req["lat"]), float(req["lng"])
+                q = _norm(str(req.get("q", "")))[:60] or "مقهى"
+                ps = places_near(q, lat, lng, int(_num(req.get("radius")) or 3000), bool(req.get("open_now")))
+                return self.reply(200, {"places": ps, "markdown": places_markdown(ps, q)})
+            if sub == "expiry":
+                if method == "POST":
+                    act = req.get("action")
+                    items = load(expiry_file(uid), [])
+                    if act == "delete":
+                        items = [x for x in items if x.get("id") != str(req.get("id", ""))]
+                    else:
+                        e = expiry_clean(req.get("item") or {})
+                        if not e:
+                            return self.error(400, "اكتب الاسم والتاريخ.")
+                        items = [x for x in items if x.get("id") != e["id"]] + [e]
+                    save(expiry_file(uid), items[-100:])
+                return self.reply(200, {"items": expiry_list(uid)})
+            if sub == "capture" and method == "POST":
+                text = _norm(str(req.get("text", "")))
+                if len(text) < 3:
+                    return self.error(400, "قل أو اكتب شي.")
+                acts = capture_parse(uid, text)
+                if not owner:
+                    acts = [a for a in acts if a["type"] != "spend"]   # المصروف للمالك بس
+                return self.reply(200, {"actions": acts})
+            if sub == "capture/save" and method == "POST":
+                acts = [a for a in (req.get("actions") or []) if isinstance(a, dict)]
+                if not owner:
+                    acts = [a for a in acts if a.get("type") != "spend"]
+                return self.reply(200, {"done": capture_save(uid, acts)})
+            if sub == "receipt" and method == "POST":
+                if not owner:
+                    return self.error(403, "المصروف للمالك بس.")
+                img = re.sub(r"^data:image/\w+;base64,", "", str(req.get("image", "")))
+                if len(img) < 1000 or len(img) > 12_000_000:
+                    return self.error(400, "الصورة ما وصلت.")
+                return self.reply(200, {"receipt": receipt_read(img)})
+            if sub == "receipt/save" and method == "POST":
+                if not owner:
+                    return self.error(403, "المصروف للمالك بس.")
+                r = req.get("receipt") or {}
+                total = _num(r.get("total"))
+                if total <= 0:
+                    return self.error(400, "المبلغ ناقص.")
+                res = spend_add_manual(uid, _norm(str(r.get("merchant", "")))[:40] or "فاتورة", total, r.get("category", ""),
+                                       at=int(_num(r.get("at")) or time.time()), src="receipt",
+                                       note="، ".join(str(x) for x in (r.get("items") or [])[:10]), card=str(r.get("card", ""))[-4:],
+                                       extra={"vat": round(_num(r.get("vat")), 2), "receipt": True})
+                return self.reply(200, res)
+            if sub == "search" and method == "POST":
+                q = _norm(str(req.get("q", "")))
+                if len(q) < 2:
+                    return self.error(400, "وش تدوّر؟")
+                return self.reply(200, search_all(uid, q))
+            if sub == "lists":
+                if method == "POST":
+                    act, lid, iid = req.get("action"), str(req.get("list", "")), str(req.get("item", ""))
+
+                    def fn(ls):
+                        l = next((x for x in ls if x["id"] == lid and _list_visible(x, uid)), None)
+                        if act == "new_list":
+                            name = _norm(str(req.get("name", "")))[:40]
+                            if name:
+                                ls.append({"id": secrets.token_hex(4), "name": name, "owner": uid,
+                                           "shared": bool(req.get("shared", True)), "items": []})
+                        elif l and act == "toggle":
+                            for i in l["items"]:
+                                if i["id"] == iid:
+                                    i["done"], i["done_by"] = not i.get("done"), uid
+                        elif l and act == "delete_item":
+                            l["items"] = [i for i in l["items"] if i["id"] != iid]
+                        elif l and act == "clear_done":
+                            l["items"] = [i for i in l["items"] if not i.get("done")]
+                        elif l and act == "delete_list" and l.get("owner") == uid:
+                            ls.remove(l)
+                    if act == "add_item":
+                        name = next((x["name"] for x in load(LISTS_FILE, []) if x["id"] == lid), str(req.get("name", "البيت")))
+                        lists_item_add(uid, name, str(req.get("text", "")))
+                    else:
+                        _lists_edit(fn)
+                return self.reply(200, {"lists": lists_get(uid)})
+            if sub == "trips" and method == "GET":
+                return self.reply(200, {"trips": trips_cards(uid) if owner else []})
+            if sub == "brief" and method == "GET":
+                return self.reply(200, {"parts": [{"title": a, "sub": b, "icon": i} for a, b, i in brief_parts(uid)]})
+        except ValueError as e:
+            return self.error(400, str(e))
+        except (KeyError, TypeError):
+            return self.error(400, "الطلب ناقص.")
+        except urllib.error.HTTPError as e:
+            return self.error(502, "الخدمة ردت بخطأ (%s)." % e.code)
+        return self.error(404, "مو موجود.")
 
     def dine_api(self, u, method):
         if u["role"] != "owner":
@@ -4349,7 +4453,7 @@ def run_task(uid, t):
         return {"text": ""}   # احتياط: ما تشتغل إلا للمالك
     if t.get("kind") == "email":
         return run_email(uid, t)
-    runners = {"updates": run_updates, "reboot": run_reboot, "disk": run_disk, "backup": run_backup, "readlater": run_readlater}
+    runners = {"updates": run_updates, "reboot": run_reboot, "brief": run_brief, "weekly": run_weekly, "disk": run_disk, "backup": run_backup, "readlater": run_readlater}
     if t.get("kind") in runners:
         return runners[t["kind"]](uid, t)
     if t.get("kind") == "watch":
@@ -5472,7 +5576,7 @@ def servers_ask(uid, q, model, servers):
 
 
 # ══ الأتمتة: تشخيص السيرفرات، التحديثات، المساحة، النسخ الاحتياطي، اقرأها بعدين، الحجوزات ══
-AUTO_KINDS = ("watch", "updates", "reboot", "disk", "backup", "readlater")
+AUTO_KINDS = ("watch", "updates", "reboot", "disk", "backup", "readlater", "brief", "weekly")
 AUTO_DEFS = [
     # key, العنوان, للمالك بس, الإعداد الافتراضي
     ("watch", "تشخيص لما يطيح سيرفر", True, {"repeat": "daily", "time": "00:00"}),
@@ -5484,6 +5588,8 @@ AUTO_DEFS = [
     ("shipments", "متابعة الشحنات", True, None),
     ("bookings", "الحجوزات ووقت الطلعة", True, None),
     ("readlater", "اقرأها بعدين", False, {"repeat": "daily", "time": "21:00"}),
+    ("brief", "ملخص الصباح", False, {"repeat": "daily", "time": "07:00"}),
+    ("weekly", "مراجعة الأسبوع", False, {"repeat": "weekly", "days": [4], "time": "21:00"}),
 ]
 EMAIL_FLAGS = ("bills", "shipments", "bookings")
 SAFE_PATH = re.compile(r"^/[A-Za-z0-9/_.\-]{1,200}$")
@@ -6033,6 +6139,656 @@ def reboot_remind_worker():
             save(REBOOT_REMIND_FILE, keep)
         except Exception as e:
             sys.stderr.write("reboot remind: %s\n" % e)
+
+
+# ── المساعد الخاص: ملخص الصباح، مراجعة الأسبوع، المواعيد المهمة، التقاط سريع، الفواتير، البحث، القوائم، الأماكن القريبة ──
+ASSIST_DAYS_AR = ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"]
+
+
+def _hhmm(ts):
+    d = datetime.datetime.fromtimestamp(ts)
+    return "%d:%02d %s" % ((d.hour + 11) % 12 + 1, d.minute, "ص" if d.hour < 12 else "م")
+
+
+def _home_ll(u):
+    h = (u or {}).get("home") or {}
+    return (h.get("lat"), h.get("lng")) if h.get("lat") else (24.71, 46.68)
+
+
+def weather_today(u):
+    """الطقس اليوم من Open-Meteo بموقع البيت (مقرّب)، وإلا الرياض."""
+    lat, lng = _home_ll(u)
+    try:
+        j = _get_json("https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode({
+            "latitude": round(lat, 1), "longitude": round(lng, 1), "timezone": "auto", "forecast_days": 1,
+            "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code"}), timeout=10)
+        dl = j.get("daily") or {}
+        tmin, tmax = round(dl["temperature_2m_min"][0]), round(dl["temperature_2m_max"][0])
+        rain = (dl.get("precipitation_probability_max") or [0])[0] or 0
+        code = (dl.get("weather_code") or [0])[0] or 0
+        sky = "مطر" if code in range(51, 100) else "غيوم" if code in (2, 3, 45, 48) else "صحو"
+        return "%d° ← %d° · %s%s" % (tmin, tmax, sky, (" · احتمال مطر %d%%" % rain) if rain >= 30 else "")
+    except Exception:
+        return ""
+
+
+def _last_run_head(uid, kind):
+    u = find_user_by_id(uid) or {}
+    t = next((x for x in u.get("tasks", []) if x.get("kind") == kind and x.get("enabled")), None)
+    if not t:
+        return None
+    runs = load(_mem_file(uid, "task-" + re.sub(r"[^0-9a-f]", "", t["id"])), [])
+    if not runs:
+        return None
+    r = runs[0]
+    return (r.get("head") or {}).get("text") or re.sub(r"[*_#]", "", (r.get("text") or "").split("\n")[0])[:120]
+
+
+def brief_parts(uid, day=None):
+    """أجزاء ملخص اليوم: كل جزء (عنوان، تفاصيل، أيقونة)."""
+    u = find_user_by_id(uid) or {}
+    owner = u.get("role") == "owner"
+    day = day or datetime.date.today()
+    out = []
+    # المواعيد
+    evs = []
+    try:
+        if owner:
+            s = datetime.datetime.combine(day, datetime.time(0, 0)).astimezone()
+            evs = ical_events(s, s + datetime.timedelta(days=1))
+    except Exception:
+        evs = []
+    if evs:
+        def _st(e):
+            try:
+                return datetime.datetime.strptime(str(e.get("start", ""))[:16], "%Y-%m-%dT%H:%M").timestamp()
+            except ValueError:
+                return 0
+        evs = sorted(evs, key=lambda e: e.get("start", ""))
+        det = " · ".join("%s %s" % ("طول اليوم" if e.get("all_day") else _hhmm(_st(e)), e.get("title", ""))
+                         for e in evs[:4])
+        out.append(("%d مواعيد" % len(evs) if len(evs) > 1 else "موعد واحد", det, "calendar"))
+    w = weather_today(u)
+    if w:
+        out.append(("الطقس", w, "sun"))
+    # الشحنات
+    if owner:
+        ships = [s for s in load(_mem_file(uid, "ships"), []) if not s.get("delivered")]
+        today_ = [s for s in ships if ship_status(s.get("status", "")) == "خرجت للتوصيل"]
+        if today_:
+            out.append(("%s توصل اليوم" % (today_[0].get("vendor") or "شحنة"), "خرجت للتوصيل", "box"))
+        elif ships:
+            out.append(("%d شحنات بالطريق" % len(ships), " · ".join((s.get("vendor") or "") for s in ships[:3]), "box"))
+    # مصروف أمس
+    if owner:
+        try:
+            d = spend_load(uid)
+            y0 = datetime.datetime.combine(day - datetime.timedelta(days=1), datetime.time(0, 0)).timestamp()
+            yt = [t for t in d["tx"].values() if y0 <= t["at"] < y0 + 86400 and spend_counted(d, t)]
+            if yt:
+                tot = sum(t["sar"] for t in yt)
+                cats = {}
+                for t in yt:
+                    cats[t["category"]] = cats.get(t["category"], 0) + t["sar"]
+                top = max(cats.items(), key=lambda x: x[1])
+                st = d["settings"]
+                left = ""
+                if st.get("budget"):
+                    left = " · باقي من حد الشهر %s" % _money(max(st["budget"] - spend_summary(d)["total"], 0))
+                out.append(("أمس %s ريال" % _money(tot), "أعلى بند: %s %s%s" % (top[0], _money(top[1]), left), "card"))
+        except Exception as e:
+            sys.stderr.write("brief spend: %s\n" % e)
+    # الإيميل والسيرفرات من آخر تشغيل
+    for kind, title, icon in (("email", "الإيميل", "mail"), ("watch", "السيرفرات", "server"), ("reboot", "الريبوت", "server")):
+        h = _last_run_head(uid, kind) if owner else None
+        if h:
+            out.append((title, h, icon))
+    # المواعيد المهمة القريبة
+    for e in expiry_due(uid, within=30):
+        out.append(("%s بعد %d يوم" % (e["title"], e["days"]), e["date"], "id"))
+    return out
+
+
+def run_brief(uid, t):
+    u = find_user_by_id(uid) or {}
+    name = (u.get("name") or "").split(" ")[0]
+    parts = brief_parts(uid)
+    hello = "صباح الخير%s ☀️" % ((" يا " + name) if name else "")
+    text = "**%s**\n" % hello + ("\n".join("- **%s**: %s" % (a, b) for a, b, _ in parts) if parts else "يومك فاضي، استمتع.")
+    items = [{"type": "brief", "title": a, "sub": b, "icon": i} for a, b, i in parts]
+    _task_runs_add(uid, t, {"at": int(time.time()), "text": text, "sources": [], "items": items,
+                            "head": {"level": "ok", "text": hello}})
+    _task_done(uid, t, text)
+    send_push(uid, hello, " · ".join(a for a, _, _ in parts)[:180] or "يومك فاضي", {"open": "task", "task": t["id"]})
+    return {"text": text}
+
+
+def run_weekly(uid, t):
+    """مراجعة الأسبوع (ليلة الجمعة): المصروف، المهام، الشحنات، وش جاي."""
+    u = find_user_by_id(uid) or {}
+    owner = u.get("role") == "owner"
+    now_ = time.time()
+    w0 = now_ - 7 * 86400
+    lines, items = [], []
+    if owner:
+        try:
+            d = spend_load(uid)
+            wk = [x for x in d["tx"].values() if x["at"] >= w0 and spend_counted(d, x)]
+            prev = [x for x in d["tx"].values() if w0 - 28 * 86400 <= x["at"] < w0 and spend_counted(d, x)]
+            tot = sum(x["sar"] for x in wk)
+            usual = sum(x["sar"] for x in prev) / 4 if prev else 0
+            diff = (" · %+d%% عن العادة" % round((tot - usual) * 100 / usual)) if usual else ""
+            lines.append("- **المصروف**: %s ريال%s" % (_money(tot), diff))
+            items.append({"type": "brief", "title": "المصروف %s" % _money(tot), "sub": diff.strip(" ·"), "icon": "card"})
+            cats = {}
+            for x in wk:
+                cats[x["category"]] = cats.get(x["category"], [0, 0])
+                cats[x["category"]][0] += x["sar"]
+                cats[x["category"]][1] += 1
+            if cats:
+                c, (s, n) = max(cats.items(), key=lambda kv: kv[1][0])
+                lines.append("- **أكثر شي**: %s · %s ريال · %d مرات" % (c, _money(s), n))
+                items.append({"type": "brief", "title": "أكثر شي %s" % c, "sub": "%s ريال · %d مرات" % (_money(s), n), "icon": "card"})
+        except Exception as e:
+            sys.stderr.write("weekly spend: %s\n" % e)
+        ships = [s for s in load(_mem_file(uid, "ships"), []) if s.get("updated", 0) >= w0]
+        if ships:
+            dl = sum(1 for s in ships if s.get("delivered"))
+            lines.append("- **الشحنات**: %d، وصل منها %d" % (len(ships), dl))
+            items.append({"type": "brief", "title": "الشحنات %d" % len(ships), "sub": "وصل %d" % dl, "icon": "box"})
+    done = [x for x in u.get("tasks", []) if x.get("last_run", 0) >= w0]
+    lines.append("- **الأتمتة**: اشتغلت %d" % len(done))
+    # الأسبوع الجاي
+    nxt = []
+    try:
+        if owner:
+            s = datetime.datetime.now().astimezone()
+            for e in sorted(ical_events(s, s + datetime.timedelta(days=7)), key=lambda e: e.get("start", ""))[:5]:
+                dd = datetime.datetime.strptime(str(e.get("start", ""))[:16], "%Y-%m-%dT%H:%M")
+                nxt.append(("%s %s" % (ASSIST_DAYS_AR[dd.weekday()], "" if e.get("all_day") else _hhmm(dd.timestamp())), e.get("title", ""), "calendar"))
+    except Exception:
+        pass
+    for e in expiry_due(uid, within=35):
+        nxt.append((e["title"], "تنتهي بعد %d يوم" % e["days"], "id"))
+    if nxt:
+        lines.append("\n**الأسبوع الجاي**")
+        lines += ["- %s: %s" % (a, b) for a, b, _ in nxt]
+        items += [{"type": "brief", "title": a, "sub": b, "icon": i, "next": True} for a, b, i in nxt]
+    text = "**أسبوعك في دقيقة 🌙**\n" + "\n".join(lines)
+    _task_runs_add(uid, t, {"at": int(now_), "text": text, "sources": [], "items": items,
+                            "head": {"level": "ok", "text": "أسبوعك في دقيقة"}})
+    _task_done(uid, t, text)
+    send_push(uid, "أسبوعك في دقيقة 🌙", re.sub(r"[*\-]", "", " · ".join(l for l in lines[:3]))[:180], {"open": "task", "task": t["id"]})
+    return {"text": text}
+
+
+# ── المواعيد المهمة: الاسم والتاريخ بس (ما نحفظ أي رقم هوية أو جواز) ──
+EXPIRY_KINDS = ("id", "car", "domain", "server", "other")
+
+
+def expiry_file(uid):
+    return _mem_file(uid, "expiry")
+
+
+def expiry_list(uid):
+    out = []
+    today = datetime.date.today()
+    for e in load(expiry_file(uid), []):
+        try:
+            d = datetime.date.fromisoformat(e["date"])
+        except (KeyError, ValueError):
+            continue
+        out.append(dict(e, days=(d - today).days))
+    return sorted(out, key=lambda e: e["days"])
+
+
+def expiry_due(uid, within=30):
+    return [e for e in expiry_list(uid) if 0 <= e["days"] <= within]
+
+
+def expiry_clean(raw):
+    title = re.sub(r"\d{6,}", "", _norm(str(raw.get("title", ""))))[:60].strip()   # أرقام طويلة (هوية، جواز) ما تنحفظ
+    try:
+        date = datetime.date.fromisoformat(str(raw.get("date", ""))[:10]).isoformat()
+    except ValueError:
+        return None
+    if not title:
+        return None
+    kind = raw.get("kind") if raw.get("kind") in EXPIRY_KINDS else "other"
+    return {"id": re.sub(r"[^0-9a-f]", "", str(raw.get("id") or "")) or secrets.token_hex(4), "title": title, "date": date, "kind": kind}
+
+
+def expiry_tick():
+    """يذكّر قبل الانتهاء بشهر، وبأسبوع، وباليوم (الساعة 9 الصبح)."""
+    if datetime.datetime.now().hour < 9:
+        return
+    for u in load(USERS, {"users": []})["users"]:
+        if u.get("disabled"):
+            continue
+        sent = load(_mem_file(u["id"], "expiry-sent"), {})
+        changed = False
+        for e in expiry_list(u["id"]):
+            for lead, msg in ((30, "بعد شهر"), (7, "بعد أسبوع"), (1, "بكرة"), (0, "اليوم")):
+                k = "%s-%s-%d" % (e["id"], e["date"], lead)
+                if e["days"] == lead and k not in sent:
+                    send_push(u["id"], "%s تنتهي %s" % (e["title"], msg), "%s%s" % (e["date"],
+                              " · جدّدها من أبشر" if e["kind"] in ("id", "car") else ""), {"open": "expiry"})
+                    sent[k] = int(time.time())
+                    changed = True
+        if changed:
+            save(_mem_file(u["id"], "expiry-sent"), dict(list(sent.items())[-500:]))
+
+
+def assist_worker():
+    while True:
+        time.sleep(300)
+        try:
+            expiry_tick()
+        except Exception as e:
+            sys.stderr.write("assist worker: %s\n" % e)
+
+
+# ── التقاط سريع: جملة وحدة فيها مصروف وتذكير وموعد ──
+CAPTURE_PROMPT = """Today is %s (%s), time now %s, timezone Asia/Riyadh.
+The user said (Arabic, Saudi dialect) one or more things to save. Split it into actions. Output ONLY JSON:
+{"actions":[{"type":"spend","merchant":"…","amount":18,"category":"%s"},
+            {"type":"reminder","text":"…","date":"YYYY-MM-DD","time":"HH:MM"},
+            {"type":"event","title":"…","date":"YYYY-MM-DD","time":"HH:MM","minutes":60},
+            {"type":"list","list":"…","items":["…"]},
+            {"type":"expiry","title":"…","date":"YYYY-MM-DD"}]}
+Rules: amounts are SAR unless stated. "العصر" = 15:30, "المغرب" ≈ 17:45, "الليل" = 21:00, "الصبح" = 08:00, "الظهر" = 12:30.
+Next weekday names mean the coming one. Leave out anything you are unsure about. Keep texts short, in Arabic.
+Text: %s"""
+
+
+def capture_parse(uid, text):
+    u = find_user_by_id(uid) or {}
+    model = pick_local_model(u.get("last_model", ""))
+    if not model:
+        raise ValueError("ما فيه موديل محلي شغّال على الماك.")
+    nowd = datetime.datetime.now()
+    raw = ollama_once(model, CAPTURE_PROMPT % (nowd.strftime("%Y-%m-%d"), ASSIST_DAYS_AR[nowd.weekday()], nowd.strftime("%H:%M"),
+                                               "|".join(SPEND_CATS), text[:600]), timeout=120, predict=600)
+    m = re.search(r"\{.*\}", raw, re.S)
+    try:
+        acts = json.loads(m.group(0)).get("actions", []) if m else []
+    except ValueError:
+        acts = []
+    out = []
+    for a in acts[:8]:
+        if not isinstance(a, dict):
+            continue
+        ty = a.get("type")
+        if ty == "spend" and _num(a.get("amount")) > 0:
+            cat = a.get("category") if a.get("category") in SPEND_CATS else cat_hint(str(a.get("merchant", "")), text)
+            out.append({"type": "spend", "merchant": _norm(str(a.get("merchant", "")))[:40] or "مصروف", "amount": round(_num(a["amount"]), 2), "category": cat})
+        elif ty in ("reminder", "event") and re.match(r"^\d{4}-\d{2}-\d{2}$", str(a.get("date", ""))):
+            tm = str(a.get("time", "")) if re.match(r"^\d{1,2}:\d{2}$", str(a.get("time", ""))) else ("09:00" if ty == "reminder" else "")
+            item = {"type": ty, "date": a["date"], "time": tm}
+            if ty == "reminder":
+                item["text"] = _norm(str(a.get("text", "")))[:120]
+            else:
+                item.update(title=_norm(str(a.get("title", "")))[:80], minutes=int(_num(a.get("minutes")) or 60))
+            if item.get("text") or item.get("title"):
+                out.append(item)
+        elif ty == "list" and a.get("items"):
+            out.append({"type": "list", "list": _norm(str(a.get("list", "")))[:40] or "البيت",
+                        "items": [_norm(str(x))[:60] for x in a["items"][:20] if str(x).strip()]})
+        elif ty == "expiry":
+            e = expiry_clean(a)
+            if e:
+                out.append(dict(e, type="expiry"))
+    return out
+
+
+def spend_add_manual(uid, merchant, sar, category, at=None, src="manual", note="", card="", extra=None):
+    """عملية يدوية (التقاط سريع أو فاتورة). لو فيه رسالة بنك بنفس المبلغ خلال يوم، تصير وحدة وتاخذ اسم المتجر."""
+    at = int(at or time.time())
+    with _INGEST:
+        d = spend_load(uid)
+        twin = None
+        for t in d["tx"].values():
+            if t.get("excluded") or t.get("type") not in SPEND_COUNTED:
+                continue
+            if abs(t["sar"] - sar) <= max(0.5, 0.01 * sar) and abs(t["at"] - at) <= 86400 and t.get("src") not in ("manual", "receipt"):
+                if not card or not t.get("card") or str(t.get("card"))[-4:] == str(card)[-4:]:
+                    twin = t
+                    break
+        if twin:
+            twin.update(merchant=merchant or twin["merchant"], category=category or twin["category"], cat_user=True)
+            if extra:
+                twin.update(extra)
+            tx = twin
+        else:
+            tid = "m" + secrets.token_hex(5)
+            tx = {"id": tid, "at": at, "type": "purchase", "merchant": merchant, "sar": round(sar, 2), "amount": round(sar, 2),
+                  "currency": "SAR", "category": category if category in SPEND_CATS else "ثاني", "cat_user": True,
+                  "text": note[:300], "bank": src, "bank_name": "فاتورة" if src == "receipt" else "يدوي", "card": card, "src": src}
+            if extra:
+                tx.update(extra)
+            d["tx"][tid] = tx
+        _spend_merge_save(uid, d)
+    return {"tx": tx["id"], "merged": bool(twin)}
+
+
+def capture_save(uid, actions):
+    done = []
+    for a in actions[:8]:
+        ty = a.get("type")
+        if ty == "spend":
+            r = spend_add_manual(uid, _norm(str(a.get("merchant", "")))[:40], _num(a.get("amount")), a.get("category", ""), src="manual")
+            done.append({"type": "spend", "ok": True, **r})
+        elif ty == "reminder":
+            nt = clean_task({"kind": "reminder", "title": str(a.get("text", ""))[:80], "prompt": str(a.get("text", "")),
+                             "repeat": "once", "date": str(a.get("date", "")), "time": str(a.get("time", "09:00"))})
+
+            def put(x, nt=nt):
+                ts = x.setdefault("tasks", [])
+                if len(ts) < TASKS_MAX:
+                    ts.insert(0, nt)
+            update_user(uid, put)
+            done.append({"type": "reminder", "ok": True, "task": nt["id"]})
+        elif ty == "list":
+            for it in a.get("items", [])[:20]:
+                lists_item_add(uid, str(a.get("list", "البيت")), str(it))
+            done.append({"type": "list", "ok": True})
+        elif ty == "expiry":
+            e = expiry_clean(a)
+            if e:
+                items = [x for x in load(expiry_file(uid), []) if x.get("id") != e["id"]] + [e]
+                save(expiry_file(uid), items[-100:])
+            done.append({"type": "expiry", "ok": bool(e)})
+        else:
+            done.append({"type": ty, "ok": False})   # المواعيد يحفظها التطبيق (تقويم الجهاز أو iCloud)
+    return done
+
+
+# ── صورة الفاتورة: تنقرى على الماك بموديل يقرأ الصور ──
+RECEIPT_PROMPT = """Read this receipt photo. Output ONLY JSON:
+{"merchant":"…","total":0,"vat":0,"date":"YYYY-MM-DD","time":"HH:MM","card_last4":"","items":["…"],"category":"%s"}
+total = the final amount paid in SAR. Use "" or 0 when not visible. Keep merchant as printed."""
+
+
+def receipt_read(img_b64):
+    model = vision_model()
+    if not model:
+        raise ValueError("ما فيه موديل يقرأ الصور على الماك. نزّل واحد مثل qwen2.5vl من «الموديلات».")
+    raw = ollama_once(model, RECEIPT_PROMPT % "|".join(SPEND_CATS), images=[img_b64], timeout=240, predict=500)
+    m = re.search(r"\{.*\}", raw, re.S)
+    try:
+        r = json.loads(m.group(0)) if m else {}
+    except ValueError:
+        r = {}
+    total = round(_num(r.get("total")), 2)
+    if total <= 0:
+        raise ValueError("ما قدرت أقرأ المبلغ. صوّرها أوضح.")
+    merchant = _norm(str(r.get("merchant", "")))[:40]
+    cat = r.get("category") if r.get("category") in SPEND_CATS else cat_hint(merchant, "")
+    at = time.time()
+    try:
+        dt = datetime.datetime.strptime("%s %s" % (r.get("date"), r.get("time") or "12:00"), "%Y-%m-%d %H:%M")
+        if abs(dt.timestamp() - at) < 60 * 86400:
+            at = dt.timestamp()
+    except (TypeError, ValueError):
+        pass
+    return {"merchant": merchant or "فاتورة", "total": total, "vat": round(_num(r.get("vat")), 2), "at": int(at),
+            "card": re.sub(r"\D", "", str(r.get("card_last4", "")))[-4:], "category": cat,
+            "items": [_norm(str(x))[:40] for x in (r.get("items") or [])[:10]]}
+
+
+# ── البحث في كل شي: ملفات الـ NAS، الإيميل، المصروف ──
+def search_all(uid, q):
+    q = _norm(q)[:120]
+    words = [w for w in re.findall(r"[\w\u0600-\u06FF]{3,}", q) if w not in ("وين", "متى", "كيف", "آخر", "مرة", "حطيت", "دفعت")]
+    groups = {"files": [], "emails": [], "spend": []}
+    u = find_user_by_id(uid) or {}
+    if u.get("role") != "owner":
+        return {"answer": "", "groups": groups}
+    # الـ NAS: بحث بالاسم (ssh find) في السيرفر اللي اسمه nas/synology
+    nas = next((s for s in load(CONFIG, {}).get("servers", []) if re.search(r"nas|synology|ds\d", s.get("name", "") + s.get("host", ""), re.I)), None)
+    if nas and words:
+        pat = " -o ".join("-iname %s" % shlex.quote("*%s*" % w) for w in words[:3])
+        r = ssh_run(nas, "find /volume1 -type f \\( %s \\) -not -path '*/@*' -not -path '*/#recycle/*' 2>/dev/null | head -12" % pat, timeout=40)
+        for line in (r.get("output") or "").splitlines():
+            if line.startswith("/volume"):
+                p = line.strip()
+                groups["files"].append({"title": p.rsplit("/", 1)[-1], "sub": p.rsplit("/", 1)[0].replace("/volume1/", "")})
+    # الإيميل: من قاعدة Mail على الماك (آخر سنة)، بالعنوان
+    try:
+        for e in mail_fetch_db(365 * 86400, limit=2000):
+            subj = e.get("subject") or ""
+            if words and any(w.lower() in subj.lower() for w in words):
+                groups["emails"].append({"title": subj[:80], "sub": "%s · %s" % ((e.get("from") or "")[:30],
+                                         str(e.get("at", ""))[:10])})
+                if len(groups["emails"]) >= 8:
+                    break
+    except Exception as ex:
+        sys.stderr.write("search mail: %s\n" % ex)
+    # المصروف
+    try:
+        d = spend_load(uid)
+        hits = [t for t in d["tx"].values() if words and any(w.lower() in (t.get("merchant", "") + " " + t.get("text", "")).lower() for w in words)]
+        for t in sorted(hits, key=lambda t: -t["at"])[:8]:
+            groups["spend"].append({"title": "%s · %s" % (t["merchant"], _money(t["sar"])),
+                                    "sub": "%s · %s" % (t.get("bank_name", ""), datetime.datetime.fromtimestamp(t["at"]).strftime("%Y-%m-%d"))})
+    except Exception:
+        pass
+    answer = ""
+    model = pick_local_model(u.get("last_model", ""))
+    flat = ["ملف: %s (%s)" % (x["title"], x["sub"]) for x in groups["files"]] + \
+           ["إيميل: %s (%s)" % (x["title"], x["sub"]) for x in groups["emails"]] + \
+           ["عملية: %s (%s)" % (x["title"], x["sub"]) for x in groups["spend"]]
+    if model and flat:
+        try:
+            answer = ollama_once(model, "السؤال: %s\nهذي النتائج اللي لقيتها:\n%s\nجاوب بجملة أو جملتين بالعامية السعودية من النتائج بس. لو ما تكفي قل وين أقرب شي."
+                                 % (q, "\n".join(flat[:20])), timeout=90, predict=200)
+        except Exception:
+            answer = ""
+    return {"answer": answer, "groups": groups}
+
+
+# ── القوائم المشتركة: للعائلة كلها على نفس البوابة ──
+LISTS_FILE = os.path.join(HOME, "lists.json")
+LISTS_LOCK = threading.Lock()
+
+
+def _list_visible(l, uid):
+    return l.get("shared") or l.get("owner") == uid
+
+
+def lists_get(uid):
+    names = {x["id"]: x.get("name", "") for x in load(USERS, {"users": []})["users"]}
+    out = []
+    for l in load(LISTS_FILE, []):
+        if _list_visible(l, uid):
+            out.append(dict(l, items=[dict(i, by_name=names.get(i.get("by"), "")) for i in l.get("items", [])]))
+    return out
+
+
+def _lists_edit(fn):
+    with LISTS_LOCK:
+        ls = load(LISTS_FILE, [])
+        r = fn(ls)
+        save(LISTS_FILE, ls)
+        return r
+
+
+def lists_item_add(uid, list_name, text):
+    text = _norm(text)[:60]
+    if not text:
+        return None
+    name = _norm(list_name)[:40] or "البيت"
+
+    def fn(ls):
+        l = next((x for x in ls if _list_visible(x, uid) and (x["name"] == name or name in x["name"] or x["name"] in name)), None)
+        if not l:
+            l = {"id": secrets.token_hex(4), "name": name if "قائمة" not in name else name.replace("قائمة", "").strip() or "البيت",
+                 "owner": uid, "shared": True, "items": []}
+            ls.append(l)
+        if not any(i["text"] == text and not i.get("done") for i in l["items"]):
+            l["items"].insert(0, {"id": secrets.token_hex(4), "text": text, "by": uid, "at": int(time.time()), "done": False})
+        return l
+    l = _lists_edit(fn)
+    me = (find_user_by_id(uid) or {}).get("name", "")
+    if l and l.get("shared"):
+        for x in load(USERS, {"users": []})["users"]:
+            if x["id"] != uid and not x.get("disabled"):
+                send_push(x["id"], "قائمة %s" % l["name"], "%s أضاف %s" % (me or "واحد", text), {"open": "lists"})
+    return l
+
+
+# ── الأماكن القريبة: Google Places (التقييم وعدد التقييمات) والمسافة من موقعك ──
+def _dist_m(a, b):
+    la1, lo1, la2, lo2 = map(math.radians, (a[0], a[1], b[0], b[1]))
+    h = math.sin((la2 - la1) / 2) ** 2 + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2
+    return 6371000 * 2 * math.asin(math.sqrt(h))
+
+
+def places_near(q, lat, lng, radius=3000, open_now=False):
+    key = load(CONFIG, {}).get("google_maps_key")
+    if not key:
+        raise ValueError("ما فيه مفتاح Google Maps في البوابة. أضفه من الإعدادات ← السفر.")
+    body = {"textQuery": q, "languageCode": "ar", "regionCode": "SA", "maxResultCount": 12,
+            "locationBias": {"circle": {"center": {"latitude": lat, "longitude": lng}, "radius": float(min(max(radius, 500), 20000))}}}
+    if open_now:
+        body["openNow"] = True
+    req = urllib.request.Request("https://places.googleapis.com/v1/places:searchText", data=json.dumps(body).encode(), headers={
+        "Content-Type": "application/json", "X-Goog-Api-Key": key,
+        "X-Goog-FieldMask": "places.id,places.displayName,places.rating,places.userRatingCount,places.location,places.shortFormattedAddress,"
+                            "places.currentOpeningHours.openNow,places.priceLevel,places.googleMapsUri,places.primaryTypeDisplayName"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        j = json.loads(r.read())
+    out = []
+    for p in j.get("places", []):
+        loc = p.get("location") or {}
+        if "latitude" not in loc:
+            continue
+        dist = _dist_m((lat, lng), (loc["latitude"], loc["longitude"]))
+        rating, count = p.get("rating") or 0, p.get("userRatingCount") or 0
+        out.append({"name": (p.get("displayName") or {}).get("text", ""), "rating": rating, "count": count,
+                    "distance_m": int(dist), "address": p.get("shortFormattedAddress", ""),
+                    "open": (p.get("currentOpeningHours") or {}).get("openNow"),
+                    "price": {"PRICE_LEVEL_INEXPENSIVE": "$", "PRICE_LEVEL_MODERATE": "$$", "PRICE_LEVEL_EXPENSIVE": "$$$",
+                              "PRICE_LEVEL_VERY_EXPENSIVE": "$$$$"}.get(p.get("priceLevel", ""), ""),
+                    "type": (p.get("primaryTypeDisplayName") or {}).get("text", ""),
+                    "maps": p.get("googleMapsUri", ""), "lat": loc["latitude"], "lng": loc["longitude"], "pid": p.get("id", ""),
+                    # ترتيب: التقييم مع عدد اللي قيّموا، وينقص مع البعد
+                    "score": round(rating * min(1.0, math.log10(count + 1) / 3) - dist / 4000, 3)})
+    out = [p for p in out if p["distance_m"] <= max(radius * 2, 3000)]
+    out = sorted(out, key=lambda p: -p["score"])[:8]
+    etas = places_eta(key, lat, lng, out)
+    for i, p in enumerate(out):
+        p["eta_min"] = etas.get(i)
+        # الضغطة تفتح الاتجاهات على طول (مو صفحة المكان)
+        p["directions"] = "https://www.google.com/maps/dir/?api=1&" + urllib.parse.urlencode(dict(
+            [("destination", "%s,%s" % (p["lat"], p["lng"])), ("travelmode", "driving")]
+            + ([("destination_place_id", p["pid"])] if p["pid"] else [])))
+    return out
+
+
+def places_eta(key, lat, lng, ps):
+    """دقايق السواقة مع الزحمة الحين لكل مكان، بطلب واحد (Routes API: computeRouteMatrix). لو فشل يرجع {}."""
+    if not ps:
+        return {}
+    try:
+        body = {"origins": [{"waypoint": {"location": {"latLng": {"latitude": lat, "longitude": lng}}}}],
+                "destinations": [{"waypoint": {"location": {"latLng": {"latitude": p["lat"], "longitude": p["lng"]}}}} for p in ps],
+                "travelMode": "DRIVE", "routingPreference": "TRAFFIC_AWARE"}
+        r = urllib.request.urlopen(urllib.request.Request(
+            "https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix", data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json", "X-Goog-Api-Key": key,
+                     "X-Goog-FieldMask": "destinationIndex,duration,condition"}), timeout=12)
+        out = {}
+        for e in json.loads(r.read()) or []:
+            if e.get("condition") == "ROUTE_EXISTS" and "duration" in e:
+                out[int(e.get("destinationIndex", 0))] = max(1, int(round(int(str(e["duration"]).rstrip("s")) / 60)))
+        return out
+    except Exception as e:
+        sys.stderr.write("places eta: %s\n" % e)
+        return {}
+
+
+def places_markdown(ps, q):
+    if not ps:
+        return "ما لقيت «%s» قريب منك." % q
+    rows = ["| | المكان | التقييم | المسافة | بالسيارة | |", "|---|---|---|---|---|---|"]
+    for i, p in enumerate(ps, 1):
+        d = "%d م" % p["distance_m"] if p["distance_m"] < 1000 else "%.1f كم" % (p["distance_m"] / 1000)
+        st = "%s%s" % (("مفتوح" if p["open"] else "مسكّر") if p["open"] is not None else "", (" · " + p["price"]) if p["price"] else "")
+        eta = ("%d د" % p["eta_min"]) if p.get("eta_min") else ""
+        rows.append("| %d | [%s](%s) | ⭐ %.1f (%s) | %s | %s | %s |" % (i, p["name"].replace("|", "/"), p.get("directions") or p["maps"],
+                                                                   p["rating"], f"{p['count']:,}", d, eta, st))
+    return "\n".join(rows)
+
+
+PLACES_CUE = re.compile(r"(قهو|كوفي|كافي|مقهى|مقاهي|مطعم|مطاعم|عشا|غدا|فطور|برجر|بيتزا|شاورما|سوشي|حلا|آيسكريم|مخبز|coffee|cafe|restaurant)", re.I)
+NEAR_CUE = re.compile(r"(قريب|جنبي|حولي|حولين|بالقرب|near|nearby|close)", re.I)
+
+
+def places_wanted(text):
+    return bool(PLACES_CUE.search(text or "") and NEAR_CUE.search(text or ""))
+
+
+def places_query(text):
+    t = re.sub(r"(عطني|اعطني|ابي|أبي|ابغى|أبغى|ممكن|مقترحات|اقتراحات|اقترح|لي|وين|فيه|قريب[ةه]?|مني|جنبي|حولي|بالقرب|من|موقعي)", " ", text)
+    return re.sub(r"\s+", " ", t).strip()[:60] or "مقهى"
+
+
+# ── الرحلات: بطاقة كاملة من الحجوزات ──
+def trips_cards(uid):
+    out = []
+    now_ = time.time()
+    u = find_user_by_id(uid) or {}
+    for b in load(_mem_file(uid, "bookings"), []):
+        if b.get("type") != "flight" or b.get("done"):
+            continue
+        st = booking_start(uid, b)
+        if not st or st < now_ - 6 * 3600 or st > now_ + 14 * 86400:
+            continue
+        al = airline_of(b.get("flight"))
+        _e = _parse_local(b.get("end", ""))
+        arr = int(_e.timestamp()) if _e else 0
+        ci = b.get("checkin") or {}
+        steps = []
+        if al:
+            op = st - AIRLINES[al]["open_h"] * 3600
+            steps.append({"title": "التشيك إن", "sub": ("فتح · " if op <= now_ else "يفتح ") + _hhmm(op), "done": bool(ci.get("id")) or op <= now_})
+        lv = b.get("leave_at")
+        if lv:
+            steps.append({"title": "المطار", "sub": "اطلع %s" % _hhmm(lv), "done": now_ >= lv})
+        if b.get("gate"):
+            steps.append({"title": "البوابة", "sub": b["gate"], "done": now_ >= st - 1800})
+        steps.append({"title": "الإقلاع", "sub": _hhmm(st), "done": now_ >= st})
+        if arr:
+            steps.append({"title": "الوصول", "sub": _hhmm(arr) + ((" · سير %s" % b["belt"]) if b.get("belt") else ""), "done": now_ >= arr})
+        out.append({"id": b.get("id"), "title": b.get("title", ""), "flight": b.get("flight", ""), "airline": al or "",
+                    "airline_name": AIRLINES[al]["name"] if al else "", "from": b.get("from", ""), "to": b.get("to", ""),
+                    "start_ts": int(st), "arrive_ts": int(arr or 0), "seat": ci.get("seat", "") or b.get("seat", ""),
+                    "ref": b.get("ref", ""), "steps": steps, "home": bool(u.get("home"))})
+    return sorted(out, key=lambda x: x["start_ts"])
+
+
+# ── تنبيهات المصروف الذكية ──
+SPEND_ALERTS = ("alert_dupe", "alert_fx")
+
+
+def spend_alerts_tx(uid, d, tx, now_):
+    """تنبيه لحظي مع العملية: مكررة، أو رسوم عملة أجنبية."""
+    st = d["settings"]
+    if st.get("alert_dupe", True):
+        for t in d["tx"].values():
+            if t is tx or t.get("excluded") or t.get("dupe_of") or t.get("type") not in SPEND_COUNTED:
+                continue
+            if abs(t["sar"] - tx["sar"]) < 0.01 and abs(t["at"] - tx["at"]) <= 600 and t.get("merchant") == tx.get("merchant") \
+                    and str(t.get("card", ""))[-4:] == str(tx.get("card", ""))[-4:]:
+                send_push(uid, "عملية مكررة؟", "خصم %s ريال مرتين من %s خلال دقايق. لو وحدة غلط، تواصل مع البنك."
+                          % (_money(tx["sar"]), tx.get("bank_name") or tx.get("merchant")), {"open": "spend"})
+                break
+    if st.get("alert_fx", True) and tx.get("currency") not in ("SAR", "", None):
+        fee = round(tx["sar"] * 0.0275, 2)
+        send_push(uid, "رسوم عملة أجنبية", "دفعت لـ %s بـ %s: رسوم تقريبية %s ريال (2.75%%). شيّك على رسوم بطاقتك."
+                  % (tx.get("merchant") or "", tx["currency"], _money(fee)), {"open": "spend"})
+
 
 
 # ── ٣. تقرير المساحة والأقراص ──
@@ -6930,7 +7686,9 @@ def spend_load(uid):
     st.setdefault("each", True)      # إشعار مع كل عملية (من رسايل الجوال)
     st.setdefault("extra_senders", [])
     st.setdefault("limits", {})      # حد لكل فئة: {"مطاعم وتوصيل": 2000}
-    st.setdefault("renew", True)     # تنبيه قبل تجديد الاشتراك بيوم
+    st.setdefault("renew", True)     # تنبيه قبل تجديد الاشتراك بـ ٣ أيام
+    st.setdefault("alert_dupe", True)  # عملية مكررة
+    st.setdefault("alert_fx", True)    # رسوم عملة أجنبية
     d.setdefault("sent", {})
     d.setdefault("status", {})
     return d
@@ -7060,7 +7818,7 @@ def spend_paypal_sar(text):
 
 CAT_HINTS = [
     ("مطاعم وتوصيل", r"jahez|جاهز|hunger|هنقر|mrsool|مرسول|toyou|keeta|كيتا|careem|starbucks|ستاربكس|mcdonald|kfc|albaik|البيك|"
-                     r"مطعم|كافي|cafe|coffee|restaurant|pizza|burger|shawarma|شاورما|dunkin|tims|tim ?horton|\bcoff\b|half million|barn"),
+                     r"مطعم|كافي|cafe|coffee|restaurant|pizza|burger|shawarma|شاورما|dunkin|tims|tim ?horton|قهو|\bcoff\b|half million|barn"),
     ("بقالة", r"panda|بنده|danube|الدانوب|tamimi|التميمي|othaim|العثيم|lulu|لولو|carrefour|كارفور|nesto|farm|المزرعة|سوبر ?ماركت|supermarket|ninja|نينجا|nana|نعناع"),
     ("بنزين", r"aldrees|الدريس|sasco|ساسكو|naft|نفط|petromin|بترومين|محطة|fuel|gas station|بنزين"),
     ("اشتراكات", r"netflix|نتفلكس|shahid|شاهد|spotify|apple\.com|icloud|youtube|osn|anghami|أنغامي|starz|chatgpt|openai|anthropic|claude|"
@@ -7441,6 +8199,10 @@ def _spend_tx_push(uid, d, tx, now):
                   "%s · %s%s%s" % (tx["merchant"] or tx["bank_name"], tx["category"],
                                    (" · %s %s" % (_money(tx["amount"]), tx["currency"])) if tx["currency"] != "SAR" else "", left),
                   {"open": "spend"})
+    try:
+        spend_alerts_tx(uid, d, tx, now)
+    except Exception as e:
+        sys.stderr.write("spend alerts: %s\n" % e)
     if st["subs"] and tx["category"] == "اشتراكات" and tx["merchant"]:
         old = [y for y in d["tx"].values() if y["id"] != tx["id"] and y["merchant"] == tx["merchant"]
                and tx["at"] - 70 * 86400 < y["at"] < tx["at"]]
@@ -7557,17 +8319,21 @@ def _spend_tick(uid, force):
             for sub in spend_subs(d):
                 due = sub["next"] - now
                 key = "renew-%s-%s" % (sub["name"], time.strftime("%Y-%m-%d", time.localtime(sub["next"])))
-                if 6 * 3600 <= due <= 36 * 3600 and key not in d["sent"]:
+                if 2 * 86400 + 6 * 3600 <= due <= 3 * 86400 + 18 * 3600 and key not in d["sent"]:
                     d["sent"][key] = int(now)
-                    send_push(uid, "%s يتجدد بكرة" % sub["name"], "بـ %s ريال" % _money(sub["amount"]), {"open": "spend"})
+                    send_push(uid, "%s يتجدد بعد ٣ أيام" % sub["name"], "بـ %s ريال · %s. تبي تلغيه؟ الحين وقته."
+                              % (_money(sub["amount"]), time.strftime("%Y-%m-%d", time.localtime(sub["next"]))), {"open": "spend"})
         dt = datetime.datetime.now()
         wk = "week-%s" % dt.strftime("%G-%V")
         if st["weekly"] and dt.weekday() == 4 and dt.hour >= 20 and wk not in d["sent"]:
             d["sent"][wk] = int(now)
             week = sum(t["sar"] * (-1 if t["type"] == "refund" else 1) for t in d["tx"].values()
                        if spend_counted(d, t) and t["at"] >= now - 7 * 86400)
-            send_push(uid, "مصروف الأسبوع", "صرفت %s ريال هالأسبوع، والشهر %s%s" % (
-                _money(week), _money(s["total"]), (" من %s" % _money(st["budget"])) if st["budget"] else ""), {"open": "spend"})
+            prev = sum(t["sar"] for t in d["tx"].values() if spend_counted(d, t) and now - 35 * 86400 <= t["at"] < now - 7 * 86400) / 4
+            hi = prev and week > prev * 1.3
+            send_push(uid, "صرف الأسبوع أعلى من العادة" if hi else "مصروف الأسبوع", "صرفت %s ريال هالأسبوع%s، والشهر %s%s" % (
+                _money(week), (" والعادة %s" % _money(prev)) if hi else "", _money(s["total"]),
+                (" من %s" % _money(st["budget"])) if st["budget"] else ""), {"open": "spend"})
         d["sent"] = {k: v for k, v in d["sent"].items() if now - v < 60 * 86400}
     _spend_merge_save(uid, d)
 
@@ -8495,6 +9261,19 @@ def dine_trips(uid):
     return "; ".join(out[:6]) or "none"
 
 
+def dine_busy(uid):
+    """«بالوقت المناسب لي»: مواعيدك المشغولة الأسبوع هذا (من iCloud) عشان يختار وقت فاضي."""
+    try:
+        s = datetime.datetime.now().astimezone()
+        evs = [e for e in ical_events(s, s + datetime.timedelta(days=7)) if not e.get("all_day")]
+    except Exception:
+        return ""
+    if not evs:
+        return ""
+    return "\n(User's calendar this week, local time — they are busy then, prefer free times: " + "; ".join(
+        "%s %s" % (str(e.get("start", ""))[:16].replace("T", " "), str(e.get("title", ""))[:30]) for e in evs[:15]) + ")"
+
+
 def dine_start(uid, request, conversation=""):
     if not os.path.exists(BROWSER_PY):
         raise ValueError("المتصفح مو مركّب على الماك. شغّل: bash mac-setup/browser/install-browser.sh")
@@ -8514,7 +9293,7 @@ def dine_start(uid, request, conversation=""):
     v = {"first_name": (me.get("first") or "").title(), "last_name": (me.get("last") or "").title(),
          "phone": d["contact"].get("phone", ""), "email": d["contact"].get("email", "")}
     job = {"id": jid, "kind": "dine", "uid": uid, "airline": "", "airline_name": "", "pnr": "", "seat": "",
-           "title": _norm(request)[:80], "request": _norm(request)[:400], "status": "running", "steps": [], "question": None,
+           "title": _norm(request)[:80], "request": _norm(request)[:400] + dine_busy(uid), "status": "running", "steps": [], "question": None,
            "options": None, "pick": None, "result": None, "error": None, "started": int(time.time()), "finished": None,
            "booking": None, "conversation": conversation, "event": threading.Event(), "answer": None, "vars": v, "key": key}
     with CHECKIN_LOCK:
@@ -8712,6 +9491,13 @@ def dine_finish(job, a):
         books.append(b)
         save(path, books[-40:])
         job["booking"] = b["id"]
+        # في تقويم iCloud (لو مربوط)، عشان يطلع مع مواعيدك ويذكّرك
+        try:
+            ical_add({"title": b["title"], "start": b["start"], "location": b["location"],
+                      "end": (start + datetime.timedelta(minutes=90)).strftime("%Y-%m-%dT%H:%M"),
+                      "notes": "%s%s" % (b["details"], (" · رقم الحجز " + res["ref"]) if res["ref"] else "")})
+        except Exception:
+            pass
     except Exception as e:
         sys.stderr.write("dine booking: %s\n" % e)
     send_push(job["uid"], "انحجز ✓", "%s · %s %s · %d أشخاص" % (res["restaurant"], res["date"], res["time"], res["party"]),
@@ -10698,6 +11484,7 @@ def main():
         _load_pending()
         threading.Thread(target=kuma_watcher, daemon=True).start()
         threading.Thread(target=reboot_remind_worker, daemon=True).start()
+        threading.Thread(target=assist_worker, daemon=True).start()
         threading.Thread(target=booking_worker, daemon=True).start()
         threading.Thread(target=email_quick_worker, daemon=True).start()
         threading.Thread(target=live_worker, daemon=True).start()

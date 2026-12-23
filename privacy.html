@@ -5,7 +5,7 @@
 <title>سياسة الخصوصية · مساعدي</title><link rel="stylesheet" href="style.css">
 </head>
 <body><main>
-<header><img src="icon.png" alt=""><div><h1>سياسة الخصوصية</h1><div class="muted">تطبيق «مساعدي» · آخر تحديث: 18 ديسمبر 2026</div></div></header>
+<header><img src="icon.png" alt=""><div><h1>سياسة الخصوصية</h1><div class="muted">تطبيق «مساعدي» · آخر تحديث: 23 ديسمبر 2026</div></div></header>
 <nav><a href="index.html">الدعم</a><a href="#en">English</a></nav>
 
 <section>
@@ -30,6 +30,10 @@
 <li><strong>Claude من Anthropic (ذكاء اصطناعي، اختياري):</strong> موديلات Claude تشتغل عند شركة Anthropic، مو في بيتك. <strong>قبل أول استخدام يطلب التطبيق موافقتك</strong> ويوضح وش ينرسل. لو وافقت: رسائل محادثات Claude، والصور والملفات المرفقة فيها، والذاكرة والمعلومات المساعدة اللي تنضاف للرد (مثل مواعيد أو مصاريف سألت عنها) تنرسل لـ Anthropic لتوليد الرد فقط. تقدر تسحب الموافقة في أي وقت من الإعدادات ← الخصوصية، وبعدها ما ينرسل لهم شي. موديلات البيت ما ترسل شي لأي طرف ثالث. تخضع لـ <a href="https://www.anthropic.com/legal/privacy">سياسة خصوصية Anthropic</a>، وAnthropic ملتزمة بحماية البيانات في خدمتها التجارية (API) بشروطها.</li>
 <li><strong>بحث الإنترنت (اختياري):</strong> لو فعّلت البحث، سؤالك ينرسل لمحرك بحث يشغّله صاحب السيرفر (SearXNG)، وهو يبحث نيابة عنك بدون بياناتك الشخصية.</li>
 <li><strong>تتبّع الشحنات (اختياري، لصاحب السيرفر):</strong> رقم التتبع فقط ينرسل لخدمة 17TRACK لو فعّلها صاحب السيرفر.</li>
+<li><strong>انميشن المطر (اختياري):</strong> عشان نعرف هل الجو ممطر، الجوال يرسل موقع تقريبي (مقرّب لحوالي ١١ كم) لخدمة الطقس Open-Meteo، مرة كل نص ساعة بالكثير وأنت فاتح الشاشة الرئيسية. ما ينرسل معه أي شي ثاني عنك. تقدر تطفيه من الإعدادات ← المناسبات. باقي المناسبات (رمضان، العيدين، اليوم الوطني، يوم التأسيس، يوم ميلادك) تنحسب في جوالك وما تطلع منه.</li>
+<li><strong>الأماكن القريبة (اختياري):</strong> لما تسأل عن مقهى أو مطعم قريب، الجوال يرسل موقعك الحالي وكلمة البحث (مثل «قهوة») لجهاز البيت، وجهاز البيت يسأل Google Places عن أماكن قريبة، وGoogle Routes عن وقت الطريق لها بالسيارة. ما ينرسل معه اسمك ولا محادثتك. لو ما سمحت بالموقع، ما ينرسل شي.</li>
+<li><strong>ملخص الصباح (اختياري):</strong> جهاز البيت يرسل موقع البيت التقريبي لخدمة الطقس Open-Meteo عشان يكتب الطقس في الملخص. مطفّي لين تشغّله من الأتمتة.</li>
+<li><strong>الفواتير والبحث والقوائم والمواعيد المهمة:</strong> تنقرى وتنحفظ في جهاز البيت بس. المواعيد المهمة (مثل انتهاء الجواز) ينحفظ منها الاسم والتاريخ بس، وأي رقم طويل (هوية أو جواز) يتشال قبل الحفظ.</li>
 <li><strong>التنبيهات:</strong> تنرسل عن طريق خدمة تنبيهات Apple (أو UnifiedPush في الأندرويد)، وفيها نص قصير مثل «الرد جاهز».</li>
 </ul>
 </section>
@@ -47,6 +51,8 @@
 <h2>الصلاحيات</h2>
 <ul>
 <li><strong>المايكروفون والتعرّف على الكلام:</strong> لتحويل كلامك لنص، فقط لما تضغط زر المايك.</li>
+<li><strong>الكاميرا:</strong> فقط لما تصوّر فاتورة أو شي تسأل عنه.</li>
+<li><strong>الموقع:</strong> فقط لما تسأل عن أماكن قريبة أو وقت الطريق لموعدك.</li>
 <li><strong>الصور:</strong> فقط الصورة اللي تختارها، وحفظ الصور المرسومة لو طلبت.</li>
 <li><strong>التقويم:</strong> لقراءة مواعيدك وإضافة موعد لما تطلب.</li>
 <li><strong>الشبكة المحلية:</strong> للاتصال بالسيرفر في البيت.</li>
@@ -72,10 +78,14 @@
 <li><strong>Claude by Anthropic (third-party AI, optional).</strong> Claude models run at Anthropic, not at home. <strong>Before first use, the app asks for your permission</strong> and explains what is sent. If you agree, the messages of your Claude conversations, the images and files attached to them, and the context added to answer (saved memory and helpful details such as events or spending you asked about) are sent to Anthropic solely to generate the reply. You can withdraw consent anytime in Settings › Privacy, after which nothing is sent to Anthropic. Home models never send data to any third party. See the <a href="https://www.anthropic.com/legal/privacy">Anthropic Privacy Policy</a>; Anthropic protects data on its commercial API under its terms.</li>
 <li><strong>Web search (optional):</strong> your query is sent to a search service (SearXNG) run by the server owner, which searches on your behalf without your personal data.</li>
 <li><strong>Shipment tracking (optional, server owner):</strong> only the tracking number is sent to 17TRACK if the owner enables it.</li>
+<li><strong>Rain animation (optional):</strong> to know if it is raining, the phone sends an approximate location (rounded to about 11 km) to the Open-Meteo weather service, at most every 30 minutes while the home screen is open. Nothing else about you is sent. You can turn it off in Settings › Occasions. The other occasions (Ramadan, Eids, National Day, Founding Day, your birthday) are calculated on your phone and never leave it.</li>
+<li><strong>Nearby places (optional):</strong> when you ask for a nearby café or restaurant, the phone sends your current location and the search word (such as “coffee”) to the home server, which asks Google Places for nearby places and Google Routes for the driving time to them. Your name and conversation are not sent. If you don’t allow location, nothing is sent.</li>
+<li><strong>Morning brief (optional):</strong> the home server sends the approximate home location to the Open-Meteo weather service to include the weather. Off until you turn it on in Automations.</li>
+<li><strong>Receipts, search, shared lists and important dates:</strong> read and stored on the home server only. Important dates (such as a passport expiry) keep only the name and date; any long number (ID or passport) is removed before saving.</li>
 <li><strong>Notifications:</strong> delivered via Apple Push Notification service (or UnifiedPush on Android) with short text such as “Reply ready”.</li>
 </ul>
 <p><strong>What is stored.</strong> On your phone: conversations and settings; keys are stored encrypted in the Keychain. On the home server: a copy of your conversations for syncing between your devices (if enabled), your display name, device model, and last-used time. A reply being written is kept temporarily until delivered (up to 6 hours). The developer stores nothing.</p>
-<p><strong>Permissions.</strong> Microphone and speech recognition (only when you tap the mic), photos (only the image you pick, and saving generated images when you ask), calendar (to read your events and add one when you ask), local network (to reach the home server), notifications (reply ready, upcoming events).</p>
+<p><strong>Permissions.</strong> Microphone and speech recognition (only when you tap the mic), camera (only when you photograph a receipt), location (only when you ask for nearby places or travel times), photos (only the image you pick, and saving generated images when you ask), calendar (to read your events and add one when you ask), local network (to reach the home server), notifications (reply ready, upcoming events).</p>
 <p><strong>Deleting data.</strong> Delete the app to remove conversations from your phone. Ask the server owner to remove your account and copy from the home server.</p>
 <p><strong>Contact.</strong> See the <a href="index.html">support page</a>.</p>
 </section>
