@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.48.3"
+VERSION = "1.49.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -448,6 +448,54 @@ class Gateway(BaseHTTPRequestHandler):
                 return self.skills_api(u, method)
             if path == "/gateway/spend":
                 return self.spend_api(u, method)
+            if path == "/gateway/widgets":
+                if u["role"] != "owner":
+                    return self.error(403, "للمالك بس.")
+                if method == "POST":
+                    req = json.loads(self.body() or b"{}")
+                    act = req.get("action")
+                    if act == "suggest":
+                        return self.reply(200, widgets_data(u, widget_suggest(str(req.get("text", ""))[:300])))
+                    if act == "preview":
+                        return self.reply(200, widgets_data(u, {"id": req.get("id"), "name": str(req.get("name", "")),
+                                                                "keys": [str(k) for k in req.get("keys", [])][:4]}))
+                    with _INGEST:
+                        ws = load(widgets_file(u["id"]), [])
+                        if act == "save":
+                            keys = [k for k in req.get("keys", []) if k in WIDGET_BLOCKS][:4]
+                            name = re.sub(r"[\x00-\x1f]", "", str(req.get("name", "")).strip())[:20] or "ودجت"
+                            if not keys:
+                                return self.error(400, "اختر شي يعرضه.")
+                            wid = str(req.get("id") or "")
+                            w = next((x for x in ws if x["id"] == wid), None)
+                            if w:
+                                w.update(name=name, keys=keys)
+                            else:
+                                ws.append({"id": secrets.token_hex(4), "name": name, "keys": keys, "at": int(time.time())})
+                                ws = ws[-12:]
+                        elif act == "delete":
+                            ws = [x for x in ws if x["id"] != str(req.get("id", ""))]
+                        else:
+                            return self.error(400, "طلب غلط.")
+                        save(widgets_file(u["id"]), ws)
+                return self.reply(200, widgets_data(u))
+            if path == "/gateway/logo" and method == "GET":
+                if u["role"] != "owner":
+                    return self.error(403, "للمالك بس.")
+                dom = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("d", [""])[0].lower()
+                if not logo_allowed(dom, u["id"]):
+                    return self.error(400, "موقع غلط.")
+                data = logo_fetch(dom)
+                if not data:
+                    return self.error(404, "ما فيه شعار.")
+                ctype = "image/png" if data[:4] == b"\x89PNG" else "image/jpeg" if data[:3] == b"\xff\xd8\xff" else "image/x-icon" if data[:4] == b"\x00\x00\x01\x00" else "application/octet-stream"
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "private, max-age=604800")
+                self.end_headers()
+                self.wfile.write(data)
+                return
             if path == "/gateway/image/settings":
                 return self.image_settings_api(u, method)
             if path == "/gateway/image" and method == "POST" or path.startswith("/gateway/image/job/"):
@@ -1050,6 +1098,30 @@ class Gateway(BaseHTTPRequestHandler):
                                     o["category"] = req["category"]
                     if "excluded" in req:
                         t["excluded"] = bool(req["excluded"])
+                elif act == "sub":
+                    # الاشتراكات: «مو اشتراك»، «لغيته»، والتذكير لكل اشتراك
+                    k = _sub_key(str(req.get("key", "")))
+                    op = req.get("op")
+                    if len(k) < 3 or op not in ("ignore", "unignore", "cancel", "mute", "unmute", "domain"):
+                        return self.error(400, "طلب غلط.")
+                    if op == "domain":
+                        dom = re.sub(r"^https?://|/.*$|^www\.", "", str(req.get("text", "")).strip().lower())
+                        doms = d.setdefault("sub_domain", {})
+                        if not dom:
+                            doms.pop(k, None)
+                        elif not _DOMAIN_RE.match(dom):
+                            return self.error(400, "اكتب موقع مثل netflix.com")
+                        else:
+                            doms[k] = dom
+                            if len(doms) > 200:
+                                doms.pop(next(iter(doms)))
+                    ign, mute, canc = set(d.get("sub_ignore", [])), set(d.get("sub_mute", [])), d.setdefault("sub_cancel", {})
+                    if op == "ignore": ign.add(k)
+                    elif op == "unignore": ign.discard(k)
+                    elif op == "mute": mute.add(k)
+                    elif op == "unmute": mute.discard(k)
+                    elif op == "cancel": canc[k] = int(time.time())
+                    d["sub_ignore"], d["sub_mute"] = sorted(ign)[:200], sorted(mute)[:200]
                 elif act in ("ingest", "paste", "applepay"):
                     pass
                 elif act != "scan":
@@ -6507,12 +6579,26 @@ def learn_public(uid, owner):
         try:
             sd = spend_load(uid)
             for mk, cat in sd.get("cat_rules", {}).items():
-                n = sum(1 for t in sd["tx"].values() if spend_same_merchant(spend_merchant_key(t.get("merchant", "")), mk))
-                spend.append({"merchant": mk, "category": cat, "count": n})
+                names = {}
+                for t in sd["tx"].values():
+                    if spend_same_merchant(spend_merchant_key(t.get("merchant", "")), mk):
+                        nm = _norm(t.get("merchant", ""))[:40] or mk
+                        names[nm] = names.get(nm, 0) + 1
+                spend.append({"merchant": mk, "category": cat, "count": sum(names.values()),
+                              "names": [{"name": k, "count": v} for k, v in sorted(names.items(), key=lambda x: -x[1])[:6]]})
         except Exception as e:
             sys.stderr.write("learn spend: %s\n" % e)
-    return {"rules": d["rules"], "spend": spend, "suggestions": learn_suggestions(d), "stats": learn_stats(d),
-            "reasons": list(LEARN_REASONS.keys())}
+    rules = []
+    for r in d["rules"]:
+        x = dict(r)
+        src = next((f for f in d["feedback"] if f.get("rule") == r["id"]), None)
+        if src:
+            x["from"] = {"reasons": src.get("reasons") or [], "note": src.get("note", ""), "at": src.get("at", 0)}
+        after = [f for f in d["feedback"] if f.get("at", 0) > r.get("at", 0) and f.get("vote") in ("up", "down")]
+        x["after"] = {"n": len(after), "up": sum(1 for f in after if f.get("vote") == "up")}
+        rules.append(x)
+    return {"rules": rules, "spend": spend, "suggestions": learn_suggestions(d), "stats": learn_stats(d),
+            "reasons": list(LEARN_REASONS.keys()), "categories": SPEND_CATS if owner else []}
 
 
 def learn_api_action(uid, owner, req):
@@ -6550,6 +6636,15 @@ def learn_api_action(uid, owner, req):
                 if sug:
                     learn_add_rule(d, req.get("text") or sug["rule"], "من مراجعة الأسبوع")
             d["suggest_done"] = ([sid] + d["suggest_done"])[:200]
+        elif a == "spend_set" and owner and req.get("category") in SPEND_CATS:
+            mk = str(req.get("merchant", ""))
+            sd = spend_load(uid)
+            if mk in sd.get("cat_rules", {}):
+                sd["cat_rules"][mk] = req["category"]
+                for o in sd["tx"].values():
+                    if spend_same_merchant(spend_merchant_key(o.get("merchant", "")), mk) and not o.get("cat_one"):
+                        o["category"] = req["category"]
+                save(spend_file(uid), sd)
         elif a == "spend_delete" and owner:
             mk = str(req.get("merchant", ""))
             sd = spend_load(uid)
@@ -8257,6 +8352,190 @@ KNOWN_SUBS = re.compile(r"netflix|نتفلكس|youtube|يوتيوب|google ?(?:o
                         r"stc ?tv|jawwy|\btod\b|bein|telfaz|deezer|audible|kindle|patreon|medium|gym|fitness|نادي|اشتراك|subscription", re.I)
 SUB_NOT = ("بنزين", "بقالة", "مطاعم وتوصيل", "مقاهي")
 
+# موقع كل خدمة معروفة: البوابة تجيب الشعار من موقعها نفسه (ما نستخدم خدمة شعارات ثانية)
+SUB_DOMAINS = [
+    (r"netflix|نتفلكس", "netflix.com"), (r"youtube|يوتيوب", "youtube.com"), (r"google ?(?:one|storage)", "one.google.com"),
+    (r"google ?play", "play.google.com"), (r"spotify|سبوتيفاي", "spotify.com"), (r"anghami|أنغامي", "anghami.com"),
+    (r"icloud", "icloud.com"), (r"apple ?music", "music.apple.com"), (r"apple ?tv", "tv.apple.com"), (r"apple|itunes", "apple.com"),
+    (r"shahid|شاهد", "shahid.mbc.net"), (r"\bosn\b", "osnplus.com"), (r"starz", "starzplay.com"), (r"disney", "disneyplus.com"),
+    (r"prime ?video|amazon ?prime", "primevideo.com"), (r"office ?365|microsoft", "microsoft.com"), (r"xbox", "xbox.com"),
+    (r"playstation|\bpsn\b", "playstation.com"), (r"nintendo", "nintendo.com"), (r"chatgpt|openai", "openai.com"),
+    (r"anthropic|claude", "claude.ai"), (r"adobe", "adobe.com"), (r"canva", "canva.com"), (r"notion", "notion.so"),
+    (r"dropbox", "dropbox.com"), (r"github", "github.com"), (r"zoom", "zoom.us"), (r"linkedin", "linkedin.com"),
+    (r"duolingo", "duolingo.com"), (r"stc ?tv|jawwy", "stctv.com"), (r"\btod\b|bein", "tod.tv"), (r"telfaz", "telfaz11.com"),
+    (r"deezer", "deezer.com"), (r"audible", "audible.com"), (r"kindle", "amazon.com"), (r"patreon", "patreon.com"),
+    (r"medium", "medium.com"), (r"figma", "figma.com"), (r"1password", "1password.com"), (r"bitwarden", "bitwarden.com"),
+    (r"tailscale", "tailscale.com"), (r"cloudflare", "cloudflare.com"), (r"digitalocean", "digitalocean.com"),
+    (r"x ?premium|twitter", "x.com"), (r"snapchat", "snapchat.com"), (r"telegram", "telegram.org"),
+]
+_SUB_DOMAINS = [(re.compile(a, re.I), b) for a, b in SUB_DOMAINS]
+LOGO_DIR = os.path.join(HOME, "logos")
+_DOMAIN_RE = re.compile(r"^(?=.{4,80}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$")
+
+
+# ── الودجتات: بيانات الودجتات الجاهزة، والودجتات اللي تسويها من المحادثة ──
+WIDGET_BLOCKS = {
+    "spend_today": "صرفت اليوم", "spend_month": "مصروف الشهر", "budget": "الميزانية", "ships": "الشحنات",
+    "next_ship": "آخر شحنة", "subs_left": "الاشتراكات", "next_sub": "التجديد الجاي", "booking": "حجزك الجاي",
+}
+WIDGET_CUES = [
+    ("spend_today", r"(?:صرف|مصروف|صرفت).{0,8}(?:اليوم|يومي)|today'?s? spend"),
+    ("spend_month", r"(?:مصروف|صرف).{0,6}(?:الشهر|شهري)|month"),
+    ("budget", r"ميزاني|budget"),
+    ("ships", r"شحن|طلبات|توصيل|ship|deliver"),
+    ("subs_left", r"اشتراك|تجديد|subscri"),
+    ("booking", r"حجز|رحل|طيار|سفر|flight|trip|booking"),
+]
+
+
+def widgets_file(uid):
+    return _mem_file(uid, "widgets")
+
+
+def widget_suggest(text):
+    t = (text or "").lower()
+    keys = [k for k, rx in WIDGET_CUES if re.search(rx, t, re.I)]
+    if "spend_today" in keys and "spend_month" in keys and not re.search(r"الشهر", t):
+        keys.remove("spend_month")
+    if not keys and re.search(r"صرف|مصروف|spend", t):
+        keys = ["spend_month"]
+    if "ships" in keys and len(keys) <= 2:
+        keys.append("next_ship")
+    if "subs_left" in keys and len(keys) <= 3:
+        keys.append("next_sub")
+    keys = list(dict.fromkeys(keys))[:4] or ["spend_today", "ships", "next_ship"]
+    m = re.search(r"(?:سمّ?ه|سميه|اسمه|بعنوان|name it)\s+[«\"']?([^\"»'\n،,.]{2,20})", text or "", re.I)
+    name = (m.group(1).strip() if m else "") or ("يومي" if "spend_today" in keys else WIDGET_BLOCKS[keys[0]])
+    return {"name": name[:20], "keys": keys}
+
+
+def widgets_data(u, draft=None):
+    """كل اللي تحتاجه الودجتات في طلب واحد (المالك بس)."""
+    uid = u["id"]
+    now = time.time()
+    d = spend_load(uid)
+    sm = spend_summary(d)
+    today0 = time.mktime(datetime.date.today().timetuple())
+    today = sum(t["sar"] * (-1 if t["type"] == "refund" else 1) for t in d["tx"].values() if spend_counted(d, t) and t["at"] >= today0)
+    month_end = time.mktime((datetime.date.today().replace(day=1) + datetime.timedelta(days=32)).replace(day=1).timetuple())
+    subs = spend_subs(d)
+    left = [x for x in subs if x["next"] < month_end]
+    lst = auto_listing(u)
+    books = [b for b in lst.get("bookings", []) if not b.get("cancelled") and (b.get("start_ts") or 0) > now - 3600]
+    b = books[0] if books else None
+    ships = lst.get("shipments", [])[:4]
+    out = {
+        "at": int(now),
+        "spend": {"enabled": bool(d["settings"].get("enabled")), "total": round(sm["total"], 2), "budget": sm.get("budget") or 0,
+                  "days_left": sm.get("days_left", 0), "month": sm.get("month", ""), "today": round(today, 2),
+                  "cats": sm.get("cats", [])[:3]},
+        "subs": {"left": round(sum(x["amount"] for x in left), 2), "count": len(left),
+                 "items": [{"name": x["name"], "amount": x["amount"], "next": x["next"], "domain": x.get("domain", "")} for x in subs[:3]]},
+        "ships": [{"vendor": x.get("vendor") or x.get("carrier") or "شحنة", "status": x.get("status", ""), "eta": x.get("eta", "")} for x in ships],
+        "booking": ({"title": b.get("title", ""), "type": b.get("type", ""), "start": int(b.get("start_ts") or 0),
+                     "leave": int(b.get("leave_at") or 0)} if b else None),
+    }
+
+    def block(k):
+        if k == "spend_today":
+            return {"key": k, "label": "صرفت اليوم", "value": _money(today), "sub": "ريال"}
+        if k == "spend_month":
+            return {"key": k, "label": "مصروف الشهر", "value": _money(sm["total"]), "sub": "باقي %d يوم" % sm.get("days_left", 0)}
+        if k == "budget":
+            bud = sm.get("budget") or 0
+            return {"key": k, "label": "الميزانية", "value": ("%d٪" % round(sm["total"] / bud * 100)) if bud else "—",
+                    "sub": ("من %s" % _money(bud)) if bud else "ما حطيت ميزانية", "progress": min(1, sm["total"] / bud) if bud else 0}
+        if k == "ships":
+            return {"key": k, "label": "الشحنات", "value": str(len(lst.get("shipments", []))), "sub": "ماشية"}
+        if k == "next_ship":
+            x = ships[0] if ships else None
+            return {"key": k, "label": "آخر شحنة", "value": (x.get("vendor") or "شحنة") if x else "ما فيه", "sub": x.get("status", "") if x else "",
+                    "tone": "warn" if x and "للتوصيل" in (x.get("status") or "") else ""}
+        if k == "subs_left":
+            return {"key": k, "label": "الاشتراكات", "value": _money(out["subs"]["left"]), "sub": "باقي هالشهر"}
+        if k == "next_sub":
+            x = subs[0] if subs else None
+            return {"key": k, "label": "التجديد الجاي", "value": x["name"][:18] if x else "ما فيه",
+                    "sub": (time.strftime("%d/%m", time.localtime(x["next"])) + " · " + _money(x["amount"])) if x else ""}
+        if k == "booking":
+            return {"key": k, "label": "حجزك الجاي", "value": (b.get("title") or "")[:22] if b else "ما فيه",
+                    "sub": time.strftime("%d/%m %H:%M", time.localtime(b["start_ts"])) if b and b.get("start_ts") else ""}
+        return None
+
+    out["custom"] = [{"id": w["id"], "name": w["name"], "keys": w["keys"], "blocks": [x for x in map(block, w["keys"]) if x]}
+                     for w in load(widgets_file(uid), [])]
+    if draft:
+        # معاينة قبل الحفظ (ما تنحفظ)
+        keys = [k for k in draft.get("keys", []) if k in WIDGET_BLOCKS][:4]
+        out["draft"] = {"id": str(draft.get("id") or ""), "name": draft.get("name", "")[:20], "keys": keys,
+                        "blocks": [x for x in map(block, keys) if x]}
+    out["catalog"] = [{"key": k, "label": v} for k, v in WIDGET_BLOCKS.items()]
+    return out
+
+
+def sub_domain(d, key, name):
+    """الموقع: اللي حطيته بنفسك، أو من قائمة الخدمات المعروفة."""
+    own = d.get("sub_domain", {}).get(key)
+    if own:
+        return own
+    return next((dom for rx, dom in _SUB_DOMAINS if rx.search(name or "")), "")
+
+
+def logo_allowed(dom, uid):
+    if not _DOMAIN_RE.match(dom or ""):
+        return False
+    if any(dom == b for _, b in SUB_DOMAINS):
+        return True
+    return dom in spend_load(uid).get("sub_domain", {}).values()
+
+
+def logo_fetch(dom):
+    """شعار الموقع: apple-touch-icon أو أيقونة الصفحة. ينحفظ في logos/ ويتحمّل مرة وحدة (والفاشل نعيده بعد أسبوع)."""
+    os.makedirs(LOGO_DIR, exist_ok=True)
+    fp = os.path.join(LOGO_DIR, dom + ".img")
+    miss = os.path.join(LOGO_DIR, dom + ".miss")
+    if os.path.exists(fp):
+        with open(fp, "rb") as f:
+            return f.read()
+    if os.path.exists(miss) and time.time() - os.path.getmtime(miss) < 7 * 86400:
+        return None
+    ua = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"}
+
+    def get(url, limit):
+        if not public_url_ok(url):
+            return None, ""
+        try:
+            with _PUBLIC_OPENER.open(urllib.request.Request(url, headers=ua), timeout=8) as r:
+                return r.read(limit + 1), r.headers.get("Content-Type", "")
+        except Exception:
+            return None, ""
+
+    base = "https://" + dom
+    cands = [base + "/apple-touch-icon.png"]
+    html, _ = get(base + "/", 600_000)
+    if html:
+        page = html.decode("utf-8", "replace")
+        links = re.findall(r"(?is)<link\b[^>]*>", page)
+        def score(tag):
+            rel = (re.search(r'rel=["\']([^"\']+)', tag, re.I) or [None, ""])[1].lower()
+            size = max([int(x) for x in re.findall(r"(\d{2,3})x\d{2,3}", tag)] or [0])
+            return (2 if "apple-touch-icon" in rel else 1 if "icon" in rel.split() else 0), size
+        for tag in sorted(links, key=score, reverse=True):
+            if score(tag)[0] == 0:
+                break
+            href = (re.search(r'href=["\']([^"\']+)', tag, re.I) or [None, ""])[1]
+            if href and not href.startswith("data:") and not href.lower().endswith(".svg"):
+                cands.insert(0 if score(tag)[0] == 2 else len(cands), urllib.parse.urljoin(base + "/", htmllib.unescape(href)))
+    cands.append(base + "/favicon.ico")
+    for u in cands[:6]:
+        data, ctype = get(u, 400_000)
+        if data and 200 < len(data) <= 400_000 and (ctype.startswith("image/") or data[:4] in (b"\x89PNG", b"\x00\x00\x01\x00") or data[:3] == b"\xff\xd8\xff"):
+            with open(fp, "wb") as f:
+                f.write(data)
+            return data
+    open(miss, "w").close()
+    return None
+
 
 def spend_is_topup(t):
     """شحن محفظة من بطاقة/بنك ثاني (مو صرف من داخل المحفظة)."""
@@ -8634,6 +8913,8 @@ def _spend_tick(uid, force):
         # اشتراك يتجدد بكرة
         if st.get("renew", True):
             for sub in spend_subs(d):
+                if sub.get("mute"):
+                    continue
                 due = sub["next"] - now
                 key = "renew-%s-%s" % (sub["name"], time.strftime("%Y-%m-%d", time.localtime(sub["next"])))
                 if 2 * 86400 + 6 * 3600 <= due <= 3 * 86400 + 18 * 3600 and key not in d["sent"]:
@@ -8791,18 +9072,21 @@ def spend_subs(d):
     """الاشتراكات: نفس المحل يتكرر كل شهر (أو كل سنة) بمبلغ قريب، أو عملية مصنّفة «اشتراكات»."""
     now = time.time()
     groups = {}
+    ignore, mute, cancel = set(d.get("sub_ignore", [])), set(d.get("sub_mute", [])), d.get("sub_cancel", {})
     for t in d["tx"].values():
         if not spend_counted(d, t) or t["type"] == "refund" or not t.get("merchant"):
             continue
         k = _sub_key(t["merchant"])
+        if k in ignore:
+            continue
         if len(k) >= 3:
             groups.setdefault(k, []).append(t)
     out = []
     for k, ts_ in groups.items():
         ts_.sort(key=lambda t: t["at"])
         last = ts_[-1]
-        if now - last["at"] > 400 * 86400:
-            continue
+        if now - last["at"] > 400 * 86400 or cancel.get(k, 0) >= last["at"]:
+            continue   # قديم، أو قلت «لغيته» بعد آخر خصم (لو انخصم بعدها يرجع)
         near = lambda a, b: abs(a - b) <= max(2, 0.15 * max(a, b))
         gaps = [(b["at"] - a["at"]) / 86400 for a, b in zip(ts_, ts_[1:]) if near(a["sar"], b["sar"])]
         monthly = [g for g in gaps if 25 <= g <= 35]
@@ -8832,7 +9116,9 @@ def spend_subs(d):
             nxt += days * 86400
         out.append({"name": last["merchant"], "amount": round(last["sar"], 2), "period": period,
                     "last": int(last["at"]), "next": int(nxt), "new": len(ts_) == 1,
-                    "bank": last.get("bank_name", "")})
+                    "bank": last.get("bank_name", ""), "key": k, "card": str(last.get("card") or "")[-4:],
+                    "first": int(ts_[0]["at"]), "mute": k in mute, "domain": sub_domain(d, k, last["merchant"]),
+                    "history": [{"at": int(t["at"]), "sar": round(t["sar"], 2)} for t in reversed(ts_[-6:])]})
     out.sort(key=lambda x: x["next"])
     return out[:40]
 
