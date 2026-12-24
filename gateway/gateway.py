@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.47.4"
+VERSION = "1.48.0"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -466,6 +466,14 @@ class Gateway(BaseHTTPRequestHandler):
                 return self.eta_api(u)
             if path.startswith("/gateway/assist/"):
                 return self.assist_api(u, method, path)
+            if path == "/gateway/learn":
+                try:
+                    if method == "POST":
+                        return self.reply(200, learn_api_action(u["id"], u["role"] == "owner", json.loads(self.body() or b"{}")))
+                    return self.reply(200, learn_public(u["id"], u["role"] == "owner"))
+                except Exception as e:
+                    sys.stderr.write("learn: %s\n" % e)
+                    return self.error(400, str(e)[:200])
             if path == "/gateway/me/home" and method == "POST":
                 req = json.loads(self.body() or b"{}")
                 try:
@@ -1031,6 +1039,15 @@ class Gateway(BaseHTTPRequestHandler):
                     if req.get("category") in SPEND_CATS:
                         t["category"] = req["category"]
                         t["cat_user"] = True
+                        mk = spend_merchant_key(t.get("merchant", ""))
+                        if req.get("only_this"):
+                            t["cat_one"] = True   # هذي العملية بس
+                        elif len(mk) >= 3:
+                            # نفس المحل: القديمة والجاية تاخذ نفس التصنيف
+                            d.setdefault("cat_rules", {})[mk] = req["category"]
+                            for o in d["tx"].values():
+                                if spend_same_merchant(spend_merchant_key(o.get("merchant", "")), mk) and not o.get("cat_one"):
+                                    o["category"] = req["category"]
                     if "excluded" in req:
                         t["excluded"] = bool(req["excluded"])
                 elif act in ("ingest", "paste", "applepay"):
@@ -3657,7 +3674,7 @@ def build_context(u, q, conv=""):
         except Exception as e:
             sys.stderr.write("spend ctx: %s\n" % e)
     return {"memory": [i["text"] for i in chosen], "items": public_items(chosen), "recall": recall,
-            "project": pctx, "spend": spend,
+            "project": pctx, "spend": spend, "learned": learn_rules_for(u["id"]),
             "embeddings": not EMBED_STATE["missing"]}
 
 
@@ -4980,22 +4997,29 @@ def _ship_vendor(x):
 
 
 def ships_public(ships, now=None):
-    """قائمة الشحنات في التطبيق: بدون اللي وصلت من أكثر من ٣ أيام، وبدون «تم الطلب» لو نفس المتجر عنده شحنة
-    انشحنت (نفسها)، وبدون شحنة فاضية (لا حالة ولا رقم) عمرها أكثر من يومين. الملف نفسه ما يتغير."""
+    """قائمة الشحنات في التطبيق. الملف نفسه ما يتغير، بس ما نعرض:
+    - اللي وصلت من أكثر من ٣ أيام (أو وصلت وما نعرف متى، وعمرها أكثر من ٣ أيام)
+    - اللي ما لها حالة وعمرها أكثر من ٣ أيام
+    - «تم الطلب» لو نفس المتجر عنده شحنة مع شركة شحن (هي نفسها)
+    «updated» يتجدد كل ما انقرى الإيميل، فالعمر نحسبه من أول مرة شفناها."""
     now = now or int(time.time())
+    def born(x):
+        return int(_num(x.get("msg_at")) or _num(x.get("created")) or _num(x.get("updated")) or 0)
     def when(x):
-        return int(_num(x.get("updated")) or _num(x.get("msg_at")) or _num(x.get("created")) or 0)
+        return int(_num(x.get("updated")) or born(x))
     out = []
     for x in ships:
         st = ship_status(x.get("status", ""))
-        if (x.get("delivered") or st == "وصلت") and now - (int(_num(x.get("delivered")) or 0) or when(x)) > 3 * 86400:
-            continue
-        if not st and not x.get("tracking") and now - when(x) > 2 * 86400:
+        if x.get("delivered") or st == "وصلت":
+            # (النسخ القديمة كانت تجدد وقت الوصول كل ما انقرى الإيميل، فنشوف عمر الشحنة بعد)
+            if now - (int(_num(x.get("delivered")) or 0) or born(x)) > 3 * 86400 or now - born(x) > 7 * 86400:
+                continue
+        elif not st and now - born(x) > 3 * 86400:
             continue
         out.append(x)
-    moving = {_ship_vendor(x) for x in out if _ship_vendor(x) and (x.get("tracking") or x.get("carrier"))
+    moving = {_ship_vendor(x) for x in out if _ship_vendor(x) and x.get("carrier")
               and ship_status(x.get("status", "")) not in ("", "تم الطلب")}
-    out = [x for x in out if not (_ship_vendor(x) in moving and not x.get("tracking") and not x.get("carrier")
+    out = [x for x in out if not (_ship_vendor(x) in moving and not x.get("carrier")
                                   and ship_status(x.get("status", "")) in ("", "تم الطلب"))]
     # الماشية فوق (الأحدث أول)، واللي وصلت تحت
     out.sort(key=lambda x: (bool(x.get("delivered") or ship_status(x.get("status", "")) == "وصلت"), -when(x)))
@@ -5073,7 +5097,7 @@ def ship_sms(uid, items):
             rec["event"] = re.sub(r"\s+", " ", text)[:120]
             news.append("📦 شحنة %s: %s" % (rec.get("vendor") or rec.get("carrier") or "", status))
         if status == "وصلت":
-            rec["delivered"] = now
+            rec.setdefault("delivered", now)
             ship_close_twin(ships, rec, now)
         rec["updated"] = now
         rec["sms_at"] = now
@@ -6241,7 +6265,7 @@ def brief_parts(uid, day=None):
         out.append(("الطقس", w, "sun"))
     # الشحنات
     if owner:
-        ships = [s for s in load(_mem_file(uid, "ships"), []) if not s.get("delivered")]
+        ships = [s for s in load(_mem_file(uid, "shipments"), []) if not s.get("delivered")]
         today_ = [s for s in ships if ship_status(s.get("status", "")) == "خرجت للتوصيل"]
         if today_:
             out.append(("%s توصل اليوم" % (today_[0].get("vendor") or "شحنة"), "خرجت للتوصيل", "box"))
@@ -6319,7 +6343,7 @@ def run_weekly(uid, t):
                 items.append({"type": "brief", "title": "أكثر شي %s" % c, "sub": "%s ريال · %d مرات" % (_money(s), n), "icon": "card"})
         except Exception as e:
             sys.stderr.write("weekly spend: %s\n" % e)
-        ships = [s for s in load(_mem_file(uid, "ships"), []) if s.get("updated", 0) >= w0]
+        ships = [s for s in load(_mem_file(uid, "shipments"), []) if s.get("updated", 0) >= w0]
         if ships:
             dl = sum(1 for s in ships if s.get("delivered"))
             lines.append("- **الشحنات**: %d، وصل منها %d" % (len(ships), dl))
@@ -6342,12 +6366,178 @@ def run_weekly(uid, t):
         lines.append("\n**الأسبوع الجاي**")
         lines += ["- %s: %s" % (a, b) for a, b, _ in nxt]
         items += [{"type": "brief", "title": a, "sub": b, "icon": i, "next": True} for a, b, i in nxt]
+    try:
+        ld = learn_load(uid)
+        st, sug = learn_stats(ld), learn_suggestions(ld)
+        if st["up"] or st["down"] or sug:
+            lines.append("\n**وش تعلّمت**: 👍 %d · 👎 %d · عدت السؤال %d" % (st["up"], st["down"], st["retry"]))
+            for x in sug:
+                lines.append("- %s ← أقترح: %s" % (x["title"], x["rule"]))
+                items.append({"type": "brief", "title": x["title"], "sub": "أقترح: " + x["rule"] + " (اعتمدها من الإعدادات ← وش تعلّمت)", "icon": "brain"})
+    except Exception as e:
+        sys.stderr.write("weekly learn: %s\n" % e)
     text = "**أسبوعك في دقيقة 🌙**\n" + "\n".join(lines)
     _task_runs_add(uid, t, {"at": int(now_), "text": text, "sources": [], "items": items,
                             "head": {"level": "ok", "text": "أسبوعك في دقيقة"}})
     _task_done(uid, t, text)
     send_push(uid, "أسبوعك في دقيقة 🌙", re.sub(r"[*\-]", "", " · ".join(l for l in lines[:3]))[:180], {"open": "task", "task": t["id"]})
     return {"text": text}
+
+
+# ── مساعدي يتعلم منك: 👍/👎، «وش كان الغلط؟»، قواعد تنطبق على ردودك، واقتراحات مراجعة الأسبوع ──
+LEARN_MAX_RULES = 40
+LEARN_REASONS = {
+    "طويل": "خلّ ردودك أقصر: الجواب أول، والشرح بعده بسطرين إذا احتاج.",
+    "معلومة غلط": "",
+    "اخترع شي": "لا تخترع أسماء أو أرقام أو أماكن. إذا ما تدري قل ما أدري، أو دوّر.",
+    "ما فهم سؤالي": "",
+    "الأمر خطير": "قبل أي أمر يحذف أو يغيّر شي في السيرفر، نبّه بوضوح ووضّح وش يسوي.",
+    "اللهجة": "رد باللهجة السعودية البسيطة، بدون فصحى.",
+}
+
+
+def learn_file(uid):
+    return _mem_file(uid, "learn")
+
+
+def learn_load(uid):
+    d = load(learn_file(uid), {})
+    d.setdefault("rules", [])
+    d.setdefault("feedback", [])
+    d.setdefault("suggest_done", [])
+    return d
+
+
+def _learn_clean(t, n=240):
+    t = re.sub(r"\s+", " ", str(t or "")).strip()
+    t = re.sub(r"\d{6,}", "", t)   # ما نحفظ أرقام طويلة (حسابات، هويات)
+    return t[:n]
+
+
+def learn_add_rule(d, text, src, kind="reply"):
+    text = _learn_clean(text, 220)
+    if len(text) < 6:
+        return None
+    for r in d["rules"]:
+        if _norm(r["text"]) == _norm(text):
+            r["on"] = True
+            return r
+    r = {"id": "r%x" % int(time.time() * 1000), "text": text, "src": src, "kind": kind, "at": int(time.time()), "on": True}
+    d["rules"].insert(0, r)
+    d["rules"] = d["rules"][:LEARN_MAX_RULES]
+    return r
+
+
+def learn_rules_for(uid):
+    """القواعد المفعّلة، تنضاف لسياق كل محادثة."""
+    try:
+        return [r["text"] for r in learn_load(uid)["rules"] if r.get("on", True)][:20]
+    except Exception:
+        return []
+
+
+def learn_suggestions(d, now=None):
+    """اقتراحات الأسبوع: 👎 بدون قاعدة، مجمّعة بالسبب، وأسئلة انعادت."""
+    now = now or int(time.time())
+    w0 = now - 7 * 86400
+    done = set(d.get("suggest_done", []))
+    out, groups = [], {}
+    for f in d["feedback"]:
+        if f.get("at", 0) < w0 or f.get("vote") != "down" or f.get("rule"):
+            continue
+        for r in f.get("reasons") or ["?"]:
+            groups.setdefault(r, []).append(f)
+    for r, fs in groups.items():
+        rule = LEARN_REASONS.get(r) or ""
+        notes = [x.get("note") for x in fs if x.get("note")]
+        if not rule and notes:
+            rule = notes[0]
+        if not rule:
+            continue
+        sid = "s-" + _key("learn", r + rule)
+        if sid in done:
+            continue
+        what = {"طويل": "ردود طويلة", "اخترع شي": "ردود فيها معلومات مخترعة", "الأمر خطير": "أوامر خطيرة بدون تنبيه",
+                "اللهجة": "ردود مو باللهجة", "معلومة غلط": "معلومات غلط", "ما فهم سؤالي": "أسئلة ما فهمتها"}.get(r, r)
+        out.append({"id": sid, "title": "%s (%s)" % (what, {1: "مرة", 2: "مرتين"}.get(len(fs), "%d مرات" % len(fs))), "rule": rule})
+    retries = {}
+    for f in d["feedback"]:
+        if f.get("at", 0) >= w0 and f.get("vote") == "retry" and f.get("q"):
+            k = _norm(f["q"])[:60]
+            retries[k] = retries.get(k, 0) + 1
+    if sum(retries.values()) >= 3:
+        sid = "s-retry-%d" % (now // (7 * 86400))
+        if sid not in done:
+            out.append({"id": sid, "title": "عدت أسئلة %d مرات هالأسبوع" % sum(retries.values()),
+                        "rule": "إذا السؤال تقني أو قصير، الجواب أول بسطر، والشرح بعده."})
+    return out[:6]
+
+
+def learn_stats(d, now=None):
+    now = now or int(time.time())
+    w0 = now - 7 * 86400
+    wk = [f for f in d["feedback"] if f.get("at", 0) >= w0]
+    return {"up": sum(1 for f in wk if f.get("vote") == "up"), "down": sum(1 for f in wk if f.get("vote") == "down"),
+            "retry": sum(1 for f in wk if f.get("vote") == "retry")}
+
+
+def learn_public(uid, owner):
+    d = learn_load(uid)
+    spend = []
+    if owner:
+        try:
+            sd = spend_load(uid)
+            for mk, cat in sd.get("cat_rules", {}).items():
+                n = sum(1 for t in sd["tx"].values() if spend_same_merchant(spend_merchant_key(t.get("merchant", "")), mk))
+                spend.append({"merchant": mk, "category": cat, "count": n})
+        except Exception as e:
+            sys.stderr.write("learn spend: %s\n" % e)
+    return {"rules": d["rules"], "spend": spend, "suggestions": learn_suggestions(d), "stats": learn_stats(d),
+            "reasons": list(LEARN_REASONS.keys())}
+
+
+def learn_api_action(uid, owner, req):
+    with _INGEST:
+        d = learn_load(uid)
+        a = req.get("action", "")
+        if a in ("feedback", "retry"):
+            vote = "retry" if a == "retry" else ("up" if req.get("vote") == "up" else "down")
+            reasons = [r for r in (req.get("reasons") or []) if r in LEARN_REASONS][:4]
+            f = {"id": "f%x" % int(time.time() * 1000), "vote": vote, "reasons": reasons, "note": _learn_clean(req.get("note"), 300),
+                 "q": _learn_clean(req.get("q"), 300), "a": _learn_clean(req.get("a"), 300), "model": str(req.get("model", ""))[:60],
+                 "msg": str(req.get("msg", ""))[:80], "at": int(time.time())}
+            # نفس الرد: آخر تقييم يمسح اللي قبله
+            d["feedback"] = [x for x in d["feedback"] if not (f["msg"] and x.get("msg") == f["msg"] and x.get("vote") != "retry"
+                                                              and vote != "retry")]
+            if vote == "down" and req.get("save_rule"):
+                text = f["note"] or " ".join(LEARN_REASONS.get(r, "") for r in reasons).strip()
+                r = learn_add_rule(d, text, "من 👎 على رد")
+                if r:
+                    f["rule"] = r["id"]
+            d["feedback"].insert(0, f)
+            d["feedback"] = d["feedback"][:400]
+        elif a == "toggle":
+            for r in d["rules"]:
+                if r["id"] == req.get("id"):
+                    r["on"] = bool(req.get("on"))
+        elif a == "delete":
+            d["rules"] = [r for r in d["rules"] if r["id"] != req.get("id")]
+        elif a == "add":
+            learn_add_rule(d, req.get("text"), "كتبتها بنفسك")
+        elif a in ("approve", "reject"):
+            sid = str(req.get("id", ""))[:80]
+            if a == "approve":
+                sug = next((x for x in learn_suggestions(d) if x["id"] == sid), None)
+                if sug:
+                    learn_add_rule(d, req.get("text") or sug["rule"], "من مراجعة الأسبوع")
+            d["suggest_done"] = ([sid] + d["suggest_done"])[:200]
+        elif a == "spend_delete" and owner:
+            mk = str(req.get("merchant", ""))
+            sd = spend_load(uid)
+            sd.get("cat_rules", {}).pop(mk, None)
+            save(spend_file(uid), sd)
+        save(learn_file(uid), d)
+    return learn_public(uid, owner)
 
 
 # ── المواعيد المهمة: الاسم والتاريخ بس (ما نحفظ أي رقم هوية أو جواز) ──
@@ -6778,7 +6968,7 @@ def places_markdown(ps, q):
 
 
 PLACES_CUE = re.compile(r"(قهو|كوفي|كافي|مقهى|مقاهي|مطعم|مطاعم|عشا|غدا|فطور|برجر|بيتزا|شاورما|سوشي|حلا|حلى|حلويات|كيك|تشيز|تشسز|دونات|كرواسون|مخبز|آيسكريم|ايسكريم|بوظة|مندي|كبسة|بخاري|مشويات|ستيك|بوفيه|لاتيه|ماتشا|coffee|cafe|café|restaurant|bakery|dessert)", re.I)
-NEAR_CUE = re.compile(r"(قريب|جنبي|حولي|حولين|بالقرب|near|nearby|close|وين|فين|افضل|أفضل|احسن|أحسن|اقترح|مقترح|ترشح|رشح|دور|دوّر|ابحث|best|where|recommend)", re.I)
+NEAR_CUE = re.compile(r"(قريب|جنبي|حولي|حولين|بالقرب|near|nearby|close|وين|فين|افضل|أفضل|احسن|أحسن|احلى|أحلى|الذ|ألذ|اقترح|اقتراح|مقترح|ترشح|ترشيح|رشح|نصحني|تنصح|دور|دوّر|ابحث|يقدم|يقدمون|عندهم|ابي|أبي|ابغى|أبغى|ودي|best|where|recommend|suggest)", re.I)
 
 
 def places_wanted(text):
@@ -7613,7 +7803,7 @@ def email_extras(uid, t, emails, model, force=False):
             old.update(status=status or old.get("status", ""), updated=int(time.time()),
                        eta=str(x.get("eta", ""))[:10] or old.get("eta", ""), carrier=carrier or old.get("carrier", ""))
             if status == "وصلت":
-                old["delivered"] = int(time.time())
+                old.setdefault("delivered", int(time.time()))   # أول مرة وصلت، ما يتجدد كل ما انقرى الإيميل
                 ship_close_twin(ships, old, int(time.time()))
             title = "شحنة %s%s" % (vendor or "", (" · " + carrier) if carrier else "")
             if changed:
@@ -7671,7 +7861,7 @@ def email_extras(uid, t, emails, model, force=False):
 # - يقرأ بس: ما يدفع ولا يحوّل ولا يرد على البنك.
 # - الرسايل: ~/Library/Messages/chat.db (يحتاج «إعادة توجيه الرسائل النصية» من الآيفون للماك، و«الوصول الكامل للقرص» لبايثون البوابة).
 SPEND_CUES = re.compile(r"(صرفت|صرفي|مصروف|مصاريف|مصروفات|كم دفعت|وش دفعت|ميزانيت|ميزانية|spent|spending|expenses)", re.I)
-SPEND_CATS = ["مطاعم وتوصيل", "بقالة", "بنزين", "اشتراكات", "تسوّق", "فواتير", "سفر", "صحة", "ترفيه", "ثاني"]
+SPEND_CATS = ["مطاعم وتوصيل", "مقاهي", "بقالة", "بنزين", "اشتراكات", "تسوّق", "فواتير", "سفر", "صحة", "ترفيه", "ثاني"]
 SPEND_COUNTED = ("purchase", "bill", "withdrawal")
 BANKS = [
     # (الرمز، الاسم، نمط اسم مرسل الـ SMS، دومين الإيميل)
@@ -7697,6 +7887,32 @@ MSG_DB = os.path.expanduser("~/Library/Messages/chat.db")
 
 def spend_file(uid):
     return _mem_file(uid, "spend")
+
+
+def spend_merchant_key(m):
+    """اسم المحل بدون الزوائد: «www ananinja com» و«ananinja» و«SA /ANANINJA» كلها «ananinja»."""
+    t = (m or "").lower()
+    t = re.sub(r"^\s*(sa|ksa)\s*/\s*", " ", t)
+    t = re.sub(r"\b(www|com|net|sa|co|llc|ltd|inc|est|store|app)\b", " ", t)
+    t = re.sub(r"[\d*#./\\|_:,-]+", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t[:40]
+
+
+def spend_same_merchant(a, b):
+    """نفس المحل حتى لو البنك قصّ الاسم: «da no» و«da no nna»."""
+    if not a or not b:
+        return False
+    return a == b or (min(len(a), len(b)) >= 5 and (a.startswith(b) or b.startswith(a)))
+
+
+def spend_rule_for(rules, key):
+    if key in rules:
+        return rules[key]
+    for k, c in rules.items():
+        if spend_same_merchant(k, key):
+            return c
+    return None
 
 
 def spend_load(uid):
@@ -7726,7 +7942,18 @@ def spend_load(uid):
         # «اشتراكات» على شي مو اشتراك (وأنت ما صنّفته بنفسك)
         if t.get("category") == "اشتراكات" and not t.get("cat_user") and not KNOWN_SUBS.search(t.get("merchant", "")):
             t["category"] = cat_hint(t.get("merchant", ""), t.get("text", ""))
+    # تصنيف «مقاهي» الجديد: القهوة اللي انحسبت مطاعم تلقائي تنتقل له (اللي صنّفته بنفسك ما يتغير)
+    for t in d["tx"].values():
+        if t.get("category") == "مطاعم وتوصيل" and not t.get("cat_user") and cat_hint(t.get("merchant", ""), t.get("text", "")) == "مقاهي":
+            t["category"] = "مقاهي"
     spend_paypal_twins(d)   # PayPal + خصم البنك = عملية وحدة
+    # صنّفت محل بنفسك: كل عملياته (القديمة والجاية) تاخذ نفس التصنيف
+    rules = d.setdefault("cat_rules", {})
+    if rules:
+        for t in d["tx"].values():
+            c = spend_rule_for(rules, spend_merchant_key(t.get("merchant", "")))
+            if c and c in SPEND_CATS and t.get("category") != c and not t.get("cat_one"):
+                t["category"] = c
     d.setdefault("cards", {})
     d.setdefault("sms_row", 0)
     d.setdefault("mail_at", 0)
@@ -7873,8 +8100,10 @@ def spend_paypal_sar(text):
 
 
 CAT_HINTS = [
-    ("مطاعم وتوصيل", r"jahez|جاهز|hunger|هنقر|mrsool|مرسول|toyou|keeta|كيتا|careem|starbucks|ستاربكس|mcdonald|kfc|albaik|البيك|"
-                     r"مطعم|كافي|cafe|coffee|restaurant|pizza|burger|shawarma|شاورما|dunkin|tims|tim ?horton|قهو|\bcoff\b|half million|barn"),
+    ("مقاهي", r"starbucks|ستاربكس|dunkin|tims|tim ?horton|half million|barn|كافي|كوفي|cafe|café|coffee|قهو|مقهى|\bcoff\b|"
+              r"brew|roast|espresso|latte|elixir|camel step|arabica|% ?arabica|overdose|كرك|karak|mazaj|مزاج|specialty"),
+    ("مطاعم وتوصيل", r"jahez|جاهز|hunger|هنقر|mrsool|مرسول|toyou|keeta|كيتا|careem|mcdonald|kfc|albaik|البيك|"
+                     r"مطعم|restaurant|pizza|burger|shawarma|شاورما"),
     ("بقالة", r"panda|بنده|danube|الدانوب|tamimi|التميمي|othaim|العثيم|lulu|لولو|carrefour|كارفور|nesto|farm|المزرعة|سوبر ?ماركت|supermarket|ninja|نينجا|nana|نعناع"),
     ("بنزين", r"aldrees|الدريس|sasco|ساسكو|naft|نفط|petromin|بترومين|محطة|fuel|gas station|بنزين"),
     ("اشتراكات", r"netflix|نتفلكس|shahid|شاهد|spotify|apple\.com|icloud|youtube|osn|anghami|أنغامي|starz|chatgpt|openai|anthropic|claude|"
@@ -7994,7 +8223,7 @@ KNOWN_SUBS = re.compile(r"netflix|نتفلكس|youtube|يوتيوب|google ?(?:o
                         r"itunes|icloud|shahid|شاهد|\bosn\b|starz|disney|prime ?video|amazon ?prime|microsoft|office ?365|xbox|playstation|\bpsn\b|"
                         r"nintendo|chatgpt|openai|anthropic|claude|adobe|canva|notion|dropbox|github|zoom|linkedin|duolingo|plus\b|بلس|"
                         r"stc ?tv|jawwy|\btod\b|bein|telfaz|deezer|audible|kindle|patreon|medium|gym|fitness|نادي|اشتراك|subscription", re.I)
-SUB_NOT = ("بنزين", "بقالة", "مطاعم وتوصيل")
+SUB_NOT = ("بنزين", "بقالة", "مطاعم وتوصيل", "مقاهي")
 
 
 def spend_is_topup(t):
@@ -8402,12 +8631,13 @@ def _spend_merge_save(uid, d):
     with _SPEND_EDIT:
         cur = spend_load(uid)
         d["settings"] = cur["settings"]
+        d["cat_rules"] = {**d.get("cat_rules", {}), **cur.get("cat_rules", {})}
         for k, c in cur["cards"].items():
             if k in d["cards"]:
                 d["cards"][k].update({x: c[x] for x in ("include", "label") if x in c})
         for k, t in cur["tx"].items():
             if k in d["tx"]:
-                d["tx"][k].update({x: t[x] for x in ("category", "excluded", "cat_user") if x in t})
+                d["tx"][k].update({x: t[x] for x in ("category", "excluded", "cat_user", "cat_one") if x in t})
             elif t.get("at", 0) >= time.time() - 400 * 86400 and not _dupe(t, d["tx"]):
                 d["tx"][k] = t   # انضافت من الجوال وهذا يقرأ: لا تضيع
         for k, c in cur["cards"].items():
@@ -10021,7 +10251,7 @@ def t17_tick(uid):
                 if eta:
                     x["eta"] = eta
                 if code == "Delivered":
-                    x["delivered"] = int(time.time())
+                    x.setdefault("delivered", int(time.time()))
                 changed = True
     if changed:
         save(path, ships)
