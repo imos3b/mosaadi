@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.48.0"
+VERSION = "1.48.2"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -1170,7 +1170,19 @@ class Gateway(BaseHTTPRequestHandler):
                 lat, lng = float(req["lat"]), float(req["lng"])
                 q = _norm(str(req.get("q", "")))[:60] or "مقهى"
                 ps = places_near(q, lat, lng, int(_num(req.get("radius")) or 3000), bool(req.get("open_now")))
-                return self.reply(200, {"places": ps, "markdown": places_markdown(ps, q)})
+                note = ""
+                # «كوفي تيراميسو» ممكن يرجع مكان واحد بس. نكمّل بنوع المكان نفسه حولك
+                base = places_base_query(q)
+                if len(ps) < 3 and base and base != q:
+                    seen = {p["name"] for p in ps}
+                    more = [p for p in places_near(base, lat, lng, int(_num(req.get("radius")) or 3000), bool(req.get("open_now")))
+                            if p["name"] not in seen]
+                    if more:
+                        for p in more:
+                            p["broad"] = True
+                        ps = (ps + more)[:8]
+                        note = "ما لقيت أماكن كثيرة لـ«%s» بالاسم، فضفت %s قريبة. الأولى (بدون علامة) هي اللي تطابق طلبه أكثر." % (q, base)
+                return self.reply(200, {"places": ps, "markdown": places_markdown(ps, q), "note": note})
             if sub == "expiry":
                 if method == "POST":
                     act = req.get("action")
@@ -6954,6 +6966,19 @@ def places_eta(key, lat, lng, ps):
         return {}
 
 
+PLACES_BASE = [("قهو|كوفي|كافي|مقهى|مقاهي|coffee|cafe|café|لاتيه|ماتشا|تيراميسو|تراميسو|ترامسو|تيرامسو|tiramisu|تشيز|تشسز|كيك|حلا|حلى|حلويات|دونات|كرواسون|كنافة|كنافه|بسبوسة|كريب|وافل|شوكولات|سينابون|سنابون", "مقاهي"),
+               ("مطعم|مطاعم|عشا|غدا|restaurant", "مطاعم"), ("مخبز|bakery", "مخابز"), ("برجر", "برجر"), ("بيتزا", "بيتزا"),
+               ("شاورما", "شاورما"), ("سوشي", "سوشي"), ("مندي|كبسة|بخاري", "مطاعم مندي"), ("آيسكريم|ايسكريم|بوظة", "آيسكريم")]
+
+
+def places_base_query(q):
+    """نوع المكان بس، بدون الطبق: «كوفي تيراميسو» ← «مقاهي»."""
+    for rx, base in PLACES_BASE:
+        if re.search(rx, q, re.I):
+            return base
+    return ""
+
+
 def places_markdown(ps, q):
     if not ps:
         return "ما لقيت «%s» قريب منك." % q
@@ -6967,7 +6992,7 @@ def places_markdown(ps, q):
     return "\n".join(rows)
 
 
-PLACES_CUE = re.compile(r"(قهو|كوفي|كافي|مقهى|مقاهي|مطعم|مطاعم|عشا|غدا|فطور|برجر|بيتزا|شاورما|سوشي|حلا|حلى|حلويات|كيك|تشيز|تشسز|دونات|كرواسون|مخبز|آيسكريم|ايسكريم|بوظة|مندي|كبسة|بخاري|مشويات|ستيك|بوفيه|لاتيه|ماتشا|coffee|cafe|café|restaurant|bakery|dessert)", re.I)
+PLACES_CUE = re.compile(r"(قهو|كوفي|كافي|مقهى|مقاهي|مطعم|مطاعم|عشا|غدا|فطور|برجر|بيتزا|شاورما|سوشي|حلا|حلى|حلويات|كيك|تشيز|تشسز|دونات|كرواسون|مخبز|آيسكريم|ايسكريم|بوظة|مندي|كبسة|بخاري|مشويات|ستيك|بوفيه|لاتيه|ماتشا|محل|محلات|تيراميسو|تراميسو|ترامسو|تيرامسو|كنافة|كنافه|بسبوسة|كريب|وافل|بان ?كيك|شوكولات|سينابون|سنابون|coffee|tiramisu|cafe|café|restaurant|bakery|dessert)", re.I)
 NEAR_CUE = re.compile(r"(قريب|جنبي|حولي|حولين|بالقرب|near|nearby|close|وين|فين|افضل|أفضل|احسن|أحسن|احلى|أحلى|الذ|ألذ|اقترح|اقتراح|مقترح|ترشح|ترشيح|رشح|نصحني|تنصح|دور|دوّر|ابحث|يقدم|يقدمون|عندهم|ابي|أبي|ابغى|أبغى|ودي|best|where|recommend|suggest)", re.I)
 
 
