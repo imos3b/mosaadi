@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.48.2"
+VERSION = "1.48.3"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -1182,6 +1182,13 @@ class Gateway(BaseHTTPRequestHandler):
                             p["broad"] = True
                         ps = (ps + more)[:8]
                         note = "ما لقيت أماكن كثيرة لـ«%s» بالاسم، فضفت %s قريبة. الأولى (بدون علامة) هي اللي تطابق طلبه أكثر." % (q, base)
+                # المكان اللي اسمه فيه طلبك (مثل «Tiramisu by Sú» لـ«تيراميسو») يطلع أول
+                words = [w for w in re.split(r"\s+", q.lower()) if len(w) >= 4]
+                alias = {"تيراميسو": "tiramisu", "تراميسو": "tiramisu", "ترامسو": "tiramisu", "تيرامسو": "tiramisu",
+                         "كنافة": "kunafa", "كنافه": "kunafa", "تشيز": "cheese", "كيك": "cake", "كوفي": "coffee"}
+                words += [alias[w] for w in list(words) if w in alias]
+                ps.sort(key=lambda p: not any(w in p["name"].lower() for w in words))   # sort ثابت: الباقي على ترتيبه
+                ps = ps[:6]   # نفس اللي يطلع بطاقات في التطبيق، عشان الرد ما يرشّح مكان ما يشوفه المستخدم
                 return self.reply(200, {"places": ps, "markdown": places_markdown(ps, q), "note": note})
             if sub == "expiry":
                 if method == "POST":
