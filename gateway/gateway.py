@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.49.0"
+VERSION = "1.49.3"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -906,6 +906,19 @@ class Gateway(BaseHTTPRequestHandler):
                 if not req["live"]:
                     for k in [k for k in LIVE_SENT if k[0] == u["id"]]:
                         LIVE_SENT.pop(k, None)
+                return self.reply(200, auto_listing(find_user_by_id(u["id"])))
+            if req.get("ship") and req.get("op") in ("done", "hide"):
+                # من التطبيق: «وصلت» أو «شيلها» لشحنة
+                path = _mem_file(u["id"], "shipments")
+                with _INGEST:
+                    ships = load(path, [])
+                    for x in ships:
+                        if x.get("key") == str(req["ship"]):
+                            if req["op"] == "done":
+                                x.update(status="وصلت", delivered=int(time.time()))
+                            else:
+                                x["hidden"] = int(time.time())
+                    save(path, ships)
                 return self.reply(200, auto_listing(find_user_by_id(u["id"])))
             txt = str(req.get("text") or "").strip()
             num, link = tracking_from_links(re.findall(r"https?://\S+", txt))
@@ -5100,7 +5113,16 @@ def ships_public(ships, now=None):
         return int(_num(x.get("updated")) or born(x))
     out = []
     for x in ships:
+        if x.get("hidden"):
+            continue   # شلتها بنفسك
         st = ship_status(x.get("status", ""))
+        # ما جانا «وصلت» بس واضح إنها وصلت: «خرجت للتوصيل» وما جت أي رسالة عنها من ٤ أيام
+        # (بعض الشحنات تبقى «خارجة للتوصيل» كم يوم وتجي رسالة كل يوم: كل رسالة تبدأ العدّ من جديد)،
+        # أو ماشية بدون أي تحديث من ٨ أيام
+        if not x.get("delivered") and st != "وصلت" and (
+                (st == "خرجت للتوصيل" and now - when(x) > 4 * 86400)
+                or (st and now - when(x) > 8 * 86400) or (not st and x.get("carrier") and now - born(x) > 5 * 86400)):
+            continue
         if x.get("delivered") or st == "وصلت":
             # (النسخ القديمة كانت تجدد وقت الوصول كل ما انقرى الإيميل، فنشوف عمر الشحنة بعد)
             if now - (int(_num(x.get("delivered")) or 0) or born(x)) > 3 * 86400 or now - born(x) > 7 * 86400:
@@ -5112,6 +5134,32 @@ def ships_public(ships, now=None):
               and ship_status(x.get("status", "")) not in ("", "تم الطلب")}
     out = [x for x in out if not (_ship_vendor(x) in moving and not x.get("carrier")
                                   and ship_status(x.get("status", "")) in ("", "تم الطلب"))]
+    # التكرار: نفس المتجر وصلت له شحنة، فالقديمة اللي «خرجت للتوصيل» أو بدون حالة من نفس المتجر هي نفسها
+    def done_at(x):
+        if x.get("delivered") or ship_status(x.get("status", "")) == "وصلت":
+            return int(_num(x.get("delivered")) or when(x))
+        return 0
+    last_done = {}
+    for x in out:
+        v, d = _ship_vendor(x), done_at(x)
+        if v and d:
+            last_done[v] = max(last_done.get(v, 0), d)
+    def twin(x):
+        v = _ship_vendor(x)
+        # نفسها بس لو ما جا عنها شي بعد ما وصلت الثانية (لو جت لها رسالة بعدها، هي طلب ثاني ونخليها)
+        return (v in last_done and not done_at(x) and when(x) <= last_done[v]
+                and ship_status(x.get("status", "")) in ("", "تم الطلب", "خرجت للتوصيل"))
+    out = [x for x in out if not twin(x)]
+    # وصلت مرتين لنفس المتجر بنفس اليومين (إيميل + رسالة): نخلي وحدة
+    seen, uniq = [], []
+    for x in sorted(out, key=lambda x: -done_at(x)):
+        d, v = done_at(x), _ship_vendor(x)
+        if d and v and any(v == sv and abs(d - sd) < 2 * 86400 for sv, sd in seen):
+            continue
+        if d and v:
+            seen.append((v, d))
+        uniq.append(x)
+    out = uniq
     # الماشية فوق (الأحدث أول)، واللي وصلت تحت
     out.sort(key=lambda x: (bool(x.get("delivered") or ship_status(x.get("status", "")) == "وصلت"), -when(x)))
     return out
@@ -8409,6 +8457,30 @@ def widget_suggest(text):
     return {"name": name[:20], "keys": keys}
 
 
+def subs_month(subs):
+    """أيام الشهر الحالي اللي فيها تجديد (اللي انخصم واللي جاي)، لودجت تقويم الاشتراكات."""
+    today = datetime.date.today()
+    m0 = today.replace(day=1)
+    m1 = (m0 + datetime.timedelta(days=32)).replace(day=1)
+    t0, t1 = time.mktime(m0.timetuple()), time.mktime(m1.timetuple())
+    out = []
+    for x in subs:
+        for h in x.get("history", []):
+            if t0 <= h["at"] < t1:
+                out.append({"day": datetime.date.fromtimestamp(h["at"]).day, "name": x["name"], "amount": h["sar"],
+                            "domain": x.get("domain", ""), "paid": True})
+        nxt = datetime.date.fromtimestamp(x["next"])
+        for _ in range(3):
+            if nxt >= m1:
+                break
+            if nxt >= m0 and not any(o["name"] == x["name"] and o["day"] == nxt.day for o in out):
+                out.append({"day": nxt.day, "name": x["name"], "amount": x["amount"], "domain": x.get("domain", ""), "paid": False})
+            if x.get("period") == "year":
+                break
+            nxt = (nxt.replace(day=1) + datetime.timedelta(days=32)).replace(day=min(nxt.day, 28))
+    return sorted(out, key=lambda o: o["day"])
+
+
 def widgets_data(u, draft=None):
     """كل اللي تحتاجه الودجتات في طلب واحد (المالك بس)."""
     uid = u["id"]
@@ -8430,7 +8502,8 @@ def widgets_data(u, draft=None):
                   "days_left": sm.get("days_left", 0), "month": sm.get("month", ""), "today": round(today, 2),
                   "cats": sm.get("cats", [])[:3]},
         "subs": {"left": round(sum(x["amount"] for x in left), 2), "count": len(left),
-                 "items": [{"name": x["name"], "amount": x["amount"], "next": x["next"], "domain": x.get("domain", "")} for x in subs[:3]]},
+                 "items": [{"name": x["name"], "amount": x["amount"], "next": x["next"], "domain": x.get("domain", "")} for x in subs[:3]],
+                 "month": subs_month(subs)},
         "ships": [{"vendor": x.get("vendor") or x.get("carrier") or "شحنة", "status": x.get("status", ""), "eta": x.get("eta", "")} for x in ships],
         "booking": ({"title": b.get("title", ""), "type": b.get("type", ""), "start": int(b.get("start_ts") or 0),
                      "leave": int(b.get("leave_at") or 0)} if b else None),
