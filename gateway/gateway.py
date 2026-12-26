@@ -20,7 +20,7 @@
   python3 gateway.py wake-setup <عنوان>  تجهيز تصحية الماك من الـ NAS (مثل http://100.71.65.118:9009)
 """
 
-VERSION = "1.49.3"
+VERSION = "1.49.4"
 # التحديث بضغطة من التطبيق: البوابة تنزّل نفسها من هنا (غيّره في config.json: "update_url")
 DEFAULT_UPDATE_URL = "https://imos3b.github.io/mosaadi/gateway/gateway.py"
 
@@ -3771,6 +3771,11 @@ def build_context(u, q, conv=""):
     pctx = project_context(u, proj, q, qv) if proj else None
     if not pctx and EMAIL_CUES.search(q):
         pctx = email_context(u)   # «اكتب رد لإيميل أحمد»: آخر ملخص إيميل ومحتواه
+    if not pctx and u.get("role") == "owner" and SHIP_ASK.search(q):
+        try:
+            pctx = ships_context(u)
+        except Exception as e:
+            sys.stderr.write("ships ctx: %s\n" % e)
     spend = None
     if u.get("role") == "owner" and SPEND_CUES.search(q):
         try:
@@ -8035,7 +8040,9 @@ def email_extras(uid, t, emails, model, force=False):
 # - للمالك بس. العمليات في spend.json (600) على الماك، وما تطلع لأحد من العائلة.
 # - يقرأ بس: ما يدفع ولا يحوّل ولا يرد على البنك.
 # - الرسايل: ~/Library/Messages/chat.db (يحتاج «إعادة توجيه الرسائل النصية» من الآيفون للماك، و«الوصول الكامل للقرص» لبايثون البوابة).
-SPEND_CUES = re.compile(r"(صرفت|صرفي|مصروف|مصاريف|مصروفات|كم دفعت|وش دفعت|ميزانيت|ميزانية|spent|spending|expenses)", re.I)
+SPEND_CUES = re.compile(r"(صرفت|صرفي|مصروف|مصاريف|مصروفات|كم دفعت|وش دفعت|ميزانيت|ميزانية|اشتراك|تجديد|يتجدد|انخصم|spent|spending|expenses|subscription|renewal)", re.I)
+# «وين شحنتي؟»: الشحنات الماشية للمحادثة
+SHIP_ASK = re.compile(r"(شحنت|شحنات|الشحنة|طلبي|طلباتي|الطرد|طرودي|وين طلب|متى يوصل|تتبع|shipment|parcel|package|tracking)", re.I)
 SPEND_CATS = ["مطاعم وتوصيل", "مقاهي", "بقالة", "بنزين", "اشتراكات", "تسوّق", "فواتير", "سفر", "صحة", "ترفيه", "ثاني"]
 SPEND_COUNTED = ("purchase", "bill", "withdrawal")
 BANKS = [
@@ -9236,8 +9243,38 @@ def spend_context(u):
             time.strftime("%m-%d", time.localtime(x["next"]))) for x in subs[:12]))
     for x in s.get("limits", []):
         lines.append("حد %s: %s من %s ريال." % (x["name"], _money(x["spent"]), _money(x["limit"])))
+    if subs:
+        mon = subs_month(subs)
+        if mon:
+            lines.append("تجديدات هالشهر بالترتيب: " + "، ".join("يوم %d %s %s ريال (%s)" % (
+                m["day"], m["name"], _money(m["amount"]), "انخصم" if m["paid"] else "جاي") for m in mon) +
+                ". المجموع %s ريال، الباقي %s ريال." % (_money(sum(m["amount"] for m in mon)),
+                                                     _money(sum(m["amount"] for m in mon if not m["paid"]))))
+    elif d["tx"]:
+        lines.append("الاشتراكات: ما لقيت اشتراكات متكررة في رسايل البنوك.")
     return {"summary": {k: s[k] for k in ("month", "days", "days_left", "total", "prev", "change", "budget", "cats", "warn", "count")},
             "text": "\n".join(lines), "sources": sources}
+
+
+def ships_context(u):
+    """للمحادثة: «وين شحنتي؟». الشحنات الماشية والواصلة قريب، كنص للموديل بدون مصادر."""
+    ships = ships_public(load(_mem_file(u["id"], "shipments"), []))
+    if not ships:
+        lines = ["ما فيه شحنات ماشية الحين (من الإيميل ورسايل شركات الشحن)."]
+    else:
+        lines = []
+        for x in ships[:10]:
+            bits = [x.get("vendor") or x.get("carrier") or "شحنة"]
+            if x.get("carrier") and x.get("carrier") != bits[0]: bits.append("مع " + x["carrier"])
+            bits.append("الحالة: " + (x.get("status") or "ما فيه تحديث"))
+            if x.get("event"): bits.append("آخر حدث: " + x["event"][:120])
+            if x.get("eta"): bits.append("الوصول المتوقع: " + x["eta"])
+            if x.get("tracking"): bits.append("رقم التتبع " + x["tracking"])
+            lines.append("- " + "، ".join(bits))
+    return {"id": "", "name": "شحناتك",
+            "instructions": ("هذي شحنات المستخدم من إيميلاته ورسايل شركات الشحن (أنت تقرأ بس). جاوب على سؤاله منها مباشرة "
+                             "بجمل قصيرة، وما تقول إنك داخل مشروع. لو ما فيها اللي يسأل عنه، قل ما لقيتها.\n" + "\n".join(lines)),
+            "chunks": []}
 
 
 def spend_worker():
